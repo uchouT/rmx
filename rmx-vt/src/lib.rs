@@ -1,0 +1,132 @@
+//! The terminal a session's process draws on, kept by `libghostty-vt`. It is
+//! never rendered; it only remembers the screen so that a client can be shown
+//! it later. Changes in libghostty's API end here.
+
+#![forbid(unsafe_code)]
+
+use libghostty_vt::Error;
+use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::mode::Mode;
+use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::selection::Selection;
+use rmx_core::Vt;
+use rmx_proto::client::Size;
+
+/// How many lines which have scrolled off the screen are kept, and shown
+/// again to a client which attaches.
+const SCROLLBACK_LINES: usize = 10_000;
+
+pub struct Terminal {
+    term: libghostty_vt::Terminal<'static>,
+}
+
+impl Terminal {
+    pub fn new(size: Size) -> Result<Self, Error> {
+        let mut term = libghostty_vt::Terminal::new(size.cols.max(1), size.rows.max(1))?;
+        // The lines are the limit. libghostty's own default is one in bytes,
+        // and small: a few hundred lines.
+        term.set_scrollback_max_lines(Some(SCROLLBACK_LINES))?
+            .set_scrollback_max_bytes(Some(usize::MAX))?;
+        Ok(Self { term })
+    }
+
+    fn try_resize(&mut self, size: Size) -> Result<(), Error> {
+        let (cols, rows) = (size.cols.max(1), size.rows.max(1));
+        let cell = |pixels: u16, cells: u16| u32::from(pixels / cells);
+        self.term
+            .resize(cols, rows, cell(size.xpixel, cols), cell(size.ypixel, rows))
+    }
+
+    fn try_snapshot(&mut self) -> Result<Vec<u8>, Error> {
+        // Synchronized output is a handshake between the process and the
+        // terminal it is drawing on right now. Replayed, it would leave the
+        // new terminal waiting for an end which may never come.
+        let synchronized = self.term.mode(Mode::SYNC_OUTPUT)?;
+        self.term.set_mode(Mode::SYNC_OUTPUT, false)?;
+        let snapshot = self.format();
+        self.term.set_mode(Mode::SYNC_OUTPUT, synchronized)?;
+        snapshot
+    }
+
+    /// The scrollback, then the screen with its modes and cursor.
+    fn format(&self) -> Result<Vec<u8>, Error> {
+        let origin = Coordinate { x: 0, y: 0 };
+        let rows = self.term.rows()?;
+        let last = Coordinate {
+            x: self.term.cols()? - 1,
+            y: u32::from(rows) - 1,
+        };
+        let mut out = Vec::new();
+
+        // The scrollback goes first, as plain styled text, and is pushed off
+        // the screen so that the screen can then be drawn at fixed positions.
+        let history = self.term.scrollback_rows()?;
+        if history > 0 {
+            let end = Coordinate {
+                x: last.x,
+                y: history as u32 - 1,
+            };
+            self.format_region(
+                Point::History(origin),
+                Point::History(end),
+                Extras::NONE,
+                &mut out,
+            )?;
+            out.extend(std::iter::repeat_n(*b"\r\n", rows.into()).flatten());
+        }
+        out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
+
+        // Not the palette: it would replace the colors of the client's own
+        // terminal with libghostty's defaults.
+        let extras = Extras::ALL.difference(Extras::PALETTE);
+        self.format_region(Point::Active(origin), Point::Active(last), extras, &mut out)?;
+
+        let title = self.term.title()?;
+        if !title.is_empty() {
+            out.extend_from_slice(b"\x1b]2;");
+            out.extend_from_slice(title);
+            out.extend_from_slice(b"\x1b\\");
+        }
+        Ok(out)
+    }
+
+    fn format_region(
+        &self,
+        start: Point,
+        end: Point,
+        extras: Extras,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let (start, end) = (self.term.grid_ref(start)?, self.term.grid_ref(end)?);
+        let mut formatter = Formatter::new(&self.term)?;
+        formatter
+            .set_format(Format::Vt)?
+            .set_unwrap(true)?
+            .set_extras(extras)?
+            .set_selection(Some(Selection::new(&self.term, start, end, false)))?;
+        out.extend_from_slice(&formatter.format_alloc(None)?);
+        Ok(())
+    }
+}
+
+/// libghostty fails these only when it is out of memory. A session is better
+/// off with a stale or blank picture of its screen than dead, so failures are
+/// logged and survived.
+impl Vt for Terminal {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.term.vt_write(bytes);
+    }
+
+    fn resize(&mut self, size: Size) {
+        if let Err(e) = self.try_resize(size) {
+            eprintln!("rmx: resizing the terminal state: {e}");
+        }
+    }
+
+    fn snapshot(&mut self) -> Vec<u8> {
+        self.try_snapshot().unwrap_or_else(|e| {
+            eprintln!("rmx: taking a snapshot of the terminal state: {e}");
+            Vec::new()
+        })
+    }
+}

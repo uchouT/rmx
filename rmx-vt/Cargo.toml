@@ -1,0 +1,22 @@
+[package]
+name = "rmx-vt"
+version = "0.1.0"
+description = "The terminal state of a session, kept by libghostty-vt."
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["vendored"]
+# Build the pinned libghostty-vt from source with Zig 0.17.x instead of
+# linking an installed copy.
+vendored = ["libghostty-vt/vendored"]
+
+[dependencies]
+rmx-proto.workspace = true
+rmx-core.workspace = true
+libghostty-vt.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,42 @@
+//! The protocol's three parties as state machines without I/O: the daemon's
+//! control thread, a session, and an attached client.
+//!
+//! Each takes the packets of its peer through one entry, `process`, and the
+//! events of its own side through the other methods. What a call comes to is
+//! its return value: the packets to send, already encoded, and the one thing
+//! the caller does next. The caller owns the sockets, the PTY and the
+//! terminal, and only carries that out.
+
+#![forbid(unsafe_code)]
+
+pub mod client;
+pub mod conn;
+pub mod control;
+pub mod session;
+
+use rmx_proto::{MAX_PAYLOAD, Packet, server};
+
+pub use self::client::Client;
+pub use self::conn::Conn;
+pub use self::control::Control;
+pub use self::session::{ConnId, Session, Vt};
+
+/// Appends `packet` to `out`, encoded.
+///
+/// Only a payload over the protocol's maximum fails to encode, and nothing
+/// rmx sends gets that large but a list of tens of thousands of sessions;
+/// such a packet is left out.
+fn push<'a>(out: &mut Vec<u8>, packet: &impl Packet<'a>) {
+    let start = out.len();
+    out.resize(start + rmx_proto::size(packet), 0);
+    if rmx_proto::encode(packet, &mut out[start..]).is_err() {
+        out.truncate(start);
+    }
+}
+
+/// Appends `bytes` to `out` as `Output` packets.
+fn push_output(out: &mut Vec<u8>, bytes: &[u8]) {
+    for chunk in bytes.chunks(MAX_PAYLOAD) {
+        push(out, &server::Message::Output(chunk));
+    }
+}

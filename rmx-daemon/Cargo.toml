@@ -1,0 +1,20 @@
+[package]
+name = "rmx-daemon"
+version = "0.1.0"
+description = "The rmx daemon: control thread and per-session event loops."
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rmx-proto.workspace = true
+rmx-core.workspace = true
+rmx-vt.workspace = true
+mio.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+signal-hook-mio.workspace = true
+
+[lints]
+workspace = true

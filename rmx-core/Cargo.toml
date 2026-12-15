@@ -1,0 +1,14 @@
+[package]
+name = "rmx-core"
+version = "0.1.0"
+description = "The protocol's state machines without I/O: the control thread, a session, a client."
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rmx-proto.workspace = true
+
+[lints]
+workspace = true

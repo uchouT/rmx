@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["rmx-proto", "rmx-core", "rmx-vt", "rmx-daemon", "xtask"]
+default-members = [".", "rmx-proto", "rmx-core", "rmx-vt", "rmx-daemon"]
+
+[workspace.package]
+authors = ["uchouT <i@uchout.moe>"]
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[workspace.dependencies]
+rmx-proto = { path = "rmx-proto" }
+rmx-core = { path = "rmx-core" }
+rmx-vt = { path = "rmx-vt" }
+rmx-daemon = { path = "rmx-daemon" }
+
+thiserror = { version = "2", default-features = false }
+
+anyhow = "1"
+mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
+rustix = { version = "1", features = ["event", "fs", "pipe", "process", "pty", "stdio", "termios"] }
+signal-hook = "0.3"
+signal-hook-mio = { version = "0.2", features = ["support-v1_0"] }
+
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+
+[package]
+name = "rmx"
+version = "0.1.0"
+description = "Persistent terminal sessions with groups. Client, CLI and daemon in one binary."
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rmx-proto.workspace = true
+rmx-core.workspace = true
+rmx-daemon.workspace = true
+anyhow.workspace = true
+mio.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+signal-hook-mio.workspace = true
+
+[lints]
+workspace = true
+
+# The build script of libghostty-vt-sys picks Zig's Debug mode when it is built
+# with debug info. That mode checks the integrity of every page on every
+# write, and a terminal fed a few hundred lines per second is of no use even
+# while developing.
+[profile.dev.package.libghostty-vt-sys]
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
