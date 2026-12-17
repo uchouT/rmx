@@ -18,8 +18,9 @@ rmx-daemon = { path = "rmx-daemon" }
 thiserror = { version = "2", default-features = false }
 
 anyhow = "1"
+libc = "0.2"
 mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
-rustix = { version = "1", features = ["event", "fs", "pipe", "process", "pty", "stdio", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "process", "pty", "stdio", "termios"] }
 signal-hook = "0.3"
 signal-hook-mio = { version = "0.2", features = ["support-v1_0"] }
 

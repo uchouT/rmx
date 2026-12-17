@@ -11,7 +11,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rmx_core::Conn;
 use rmx_proto::server;
-use rustix::pipe::PipeFlags;
 
 pub type DaemonConn = Conn<UnixStream>;
 
@@ -58,7 +57,7 @@ pub fn reply(conn: &mut DaemonConn) -> Result<server::Message<'_>> {
 /// Starts a daemon and waits until it accepts connections, or has given up
 /// because there is one already.
 fn start() -> Result<()> {
-    let (ready, listening) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
+    let (mut ready, listening) = std::io::pipe()?;
     let log = File::options().append(true).create(true).open(log_path());
 
     // Dropped with the statement, and with it this process's copy of the
@@ -71,7 +70,7 @@ fn start() -> Result<()> {
         .status()?;
 
     // The daemon closes its end once it listens, or by exiting.
-    File::from(ready).read_to_end(&mut Vec::new())?;
+    ready.read_to_end(&mut Vec::new())?;
     Ok(())
 }
 

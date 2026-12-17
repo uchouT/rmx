@@ -14,7 +14,6 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
-use rustix::pipe::PipeFlags;
 
 use crate::target::Target;
 use crate::tty::Tty;
@@ -26,7 +25,7 @@ const PICKER: &str = r#""$RMX" ls | fzf --reverse | cut -f1 | xargs -r "$RMX" sw
 
 /// Runs the popup on the terminal and returns the session it asked for.
 pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {
-    let (result, request) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
+    let (mut result, request) = std::io::pipe()?;
     // The popup is to inherit its end.
     rustix::io::fcntl_setfd(&request, FdFlags::empty())?;
     let command = std::env::var("RMX_POPUP").unwrap_or_else(|_| PICKER.to_owned());
@@ -50,7 +49,7 @@ pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {
     // this takes what was written and does not wait for the end.
     rustix::fs::fcntl_setfl(&result, OFlags::NONBLOCK)?;
     let mut written = Vec::new();
-    match File::from(result).read_to_end(&mut written) {
+    match result.read_to_end(&mut written) {
         Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e.into()),
         _ => {}
     }

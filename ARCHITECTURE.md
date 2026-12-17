@@ -18,7 +18,7 @@ src/          rmx（唯一的二进制）：CLI、attach 循环、popup 宿主�
 rmx-proto/    包与编解码，见 PROTOCOL.md。no_std，无 IO
 rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；Conn；定义 Vt trait
 rmx-vt/       libghostty-vt 的薄封装，实现 Vt trait：feed、resize、快照
-rmx-daemon/   控制线程、session 线程、PTY；由 `rmx daemon` 进入
+rmx-daemon/   控制线程、session 线程、PTY；由 `rmx daemon` 进入。平台差异全在 `src/sys/`
 xtask/        cargo xtask：ci、doctor
 ```
 
@@ -90,7 +90,7 @@ session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面�
 
 | 组件 | 模型 | 关注的事件源 |
 |---|---|---|
-| session 线程 ×N | mio 循环 | 启动时 openpty + spawn；之后 master、子进程的 pidfd（均为 `SourceFd`）、client 连接、`Waker` |
+| session 线程 ×N | mio 循环 | 启动时 openpty + spawn；之后 master、子进程的退出通知（Linux 上是 pidfd，macOS 上是 kqueue；均为 `SourceFd`）、client 连接、`Waker` |
 | 控制线程 | mio 循环 | `rmx.sock`、不属于任何 session 的连接、`Waker`、SIGTERM/SIGINT（`signal-hook-mio`） |
 | client | 单线程 mio 循环 | stdin、socket、信号（`signal-hook-mio`）；stdout 阻塞写；只在 popup 期间阻塞 |
 | CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`） |
@@ -119,7 +119,7 @@ mio 循环的规则：
 |---|---|
 | 单一所有者，VT 不加锁 | libghostty 的 `Terminal` 为 `!Send`：由 session 线程自己创建，跨线程只传字节与 fd；代码中没有 `Arc<Mutex<_>>` |
 | 连接只有一个所有者 | `UnixStream` 被 move 进 channel，原线程在类型上无法再使用 |
-| fd 全部 CLOEXEC | fd 由 std、mio、rustix 创建，全部带 CLOEXEC；全程使用 `OwnedFd`/`BorrowedFd`。唯一的例外是 popup 继承的结果管道 |
+| fd 全部 CLOEXEC | fd 由 std、mio、rustix 创建，全部带 CLOEXEC；全程使用 `OwnedFd`/`BorrowedFd`。唯一的例外是 popup 继承的结果管道。macOS 不能在创建时原子地设置 CLOEXEC，别的线程恰在此时 fork 出的子进程会带上它，所以那里的子进程在 exec 前自己把 stderr 之后的 fd 都标上 CLOEXEC |
 | 缓冲有界 | 包长上限 1 MiB；client 的积压超过上限即 lagging；PTY 输入超过上限即丢弃 |
 | ID 不可变 | `SessionAddr` 的字段没有任何修改路径；显示名另存于 `Entry::name` |
 | 字节不改写 | 测试：任意字节流经过 rmx 后逐字节一致 |
@@ -128,8 +128,8 @@ mio 循环的规则：
 ## unsafe 与 fd
 
 - FFI 的 `unsafe` 留在上游 `libghostty-vt` 内；`rmx-proto`、`rmx-core`、`rmx-vt` 均 `#![forbid(unsafe_code)]`。
-- 子进程用 `std::process::Command` 创建；CLOEXEC 与信号复位交给 std。`pre_exec` 只做 `setsid` 与 `TIOCSCTTY`。
-- 整个仓库只有这一处 `unsafe`，在 `rmx-daemon/src/pty.rs` 的 `sys` 模块里，附 `// SAFETY:`；`rmx-daemon` 其余部分 `#![deny(unsafe_code)]`。
+- 子进程用 `std::process::Command` 创建；CLOEXEC 与信号复位交给 std。`pre_exec` 只做 `setsid` 与 `TIOCSCTTY`，在 macOS 上另外给继承来的 fd 标 CLOEXEC，都是系统调用。
+- `unsafe` 只在 `rmx-daemon/src/sys/` 里，每处附 `// SAFETY:`：`pre_exec`，以及 macOS 上的 `kevent` 与 `proc_pidinfo`。`rmx-daemon` 其余部分 `#![deny(unsafe_code)]`。
 - 按编号继承的 fd（popup 的 `RMX_RESULT_FD`）通过 `/dev/fd/N` 重新打开，而不是 `from_raw_fd`。
 - 系统调用用 `rustix`（遵循 I/O safety）。
 
@@ -143,7 +143,7 @@ mio 循环的规则：
 
 `mio`、`rustix`、`signal-hook` + `signal-hook-mio`、`libghostty-vt`、`thiserror`；二进制另有 `anyhow`。
 
-仅支持 Linux：依赖 pidfd 与 `/dev/fd`。
+支持 Linux 与 macOS，不支持 Windows。两者的差别都在 `rmx-daemon/src/sys/` 的 `linux.rs` 与 `macos.rs` 里，接口相同：打开 PTY 的 master、得知子进程退出（pidfd / kqueue 的 `EVFILT_PROC`）、读一个进程的工作目录（`/proc` / `proc_pidinfo`）、exec 前子进程要做的事。其他代码看不到平台差异。macOS 上另依赖 `libc`。
 
 ## 测试
 

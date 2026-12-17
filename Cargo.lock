@@ -401,6 +401,7 @@ dependencies = [
 name = "rmx-daemon"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mio",
  "rmx-core",
  "rmx-proto",

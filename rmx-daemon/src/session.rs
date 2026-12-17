@@ -25,6 +25,7 @@ use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
 
 use crate::pty::{self, Pty};
+use crate::sys;
 
 const WAKE: Token = Token(0);
 const MASTER: Token = Token(1);
@@ -423,7 +424,7 @@ impl<'a> Session<'a> {
 
     /// Where the session is: the working directory of its shell.
     fn dir(&self) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.child.id())).ok()
+        sys::cwd(self.child.id())
     }
 
     /// Passes a packet on to the control thread, which answers it.

@@ -10,6 +10,8 @@
 mod control;
 mod pty;
 mod session;
+#[allow(unsafe_code)]
+mod sys;
 
 use std::fs::{self, DirBuilder, File};
 use std::io;

@@ -11,9 +11,9 @@ use std::process::{Child, Command, Stdio};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::Size;
 use rustix::fs::{Mode, OFlags};
-use rustix::process::{Pid, PidfdFlags};
-use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
+
+use crate::sys;
 
 pub(crate) struct Pty {
     pub master: OwnedFd,
@@ -33,8 +33,7 @@ impl Pty {
         dir: Option<&Path>,
         env: &[u8],
     ) -> io::Result<Self> {
-        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-        let master = rustix::pty::openpt(flags)?;
+        let master = sys::open_master()?;
         rustix::pty::grantpt(&master)?;
         rustix::pty::unlockpt(&master)?;
         let name = rustix::pty::ptsname(&master, Vec::new())?;
@@ -86,9 +85,7 @@ impl Pty {
         // `command` holds the daemon's last copies of the slave. They have to
         // go once the child runs, or the master would never see a hangup.
         let child = sys::spawn_on_terminal(command)?;
-
-        let pid = Pid::from_child(&child);
-        let exited = rustix::process::pidfd_open(pid, PidfdFlags::empty())?;
+        let exited = sys::watch_exit(&child)?;
         Ok(Self {
             master,
             child,
@@ -105,30 +102,4 @@ pub(crate) fn resize(master: &OwnedFd, size: Size) -> io::Result<()> {
         ws_ypixel: size.ypixel,
     };
     Ok(rustix::termios::tcsetwinsize(master, winsize)?)
-}
-
-/// The one thing which cannot be done without `unsafe`: running code in the
-/// child between `fork` and `exec`.
-#[allow(unsafe_code)]
-mod sys {
-    use std::io;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
-
-    /// Spawns `command` as the leader of a new kernel session whose
-    /// controlling terminal is the command's stdin.
-    pub(super) fn spawn_on_terminal(mut command: Command) -> io::Result<Child> {
-        // SAFETY: the closure runs in the forked child of a multithreaded
-        // process, where only async-signal-safe functions may be called. It
-        // makes two system calls, `setsid` and `ioctl`, and nothing else: no
-        // allocation, no locks.
-        unsafe {
-            command.pre_exec(|| {
-                rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-                Ok(())
-            });
-        }
-        command.spawn()
-    }
 }
