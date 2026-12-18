@@ -23,7 +23,7 @@ usage: rmx <command>
                                  group is created if it does not exist
   a, attach <group> -s <id>      attach to that session of the group
   a, attach <group> -n           attach to a new session of the group
-  ls, list                       list sessions as <group>:<id>, name, clients
+  ls, list                       list sessions as <group>:<id> and name
   kill <group>:<id>              end a session
   rename <group>:<id> <name>     set a session's display name
   history [<group>:<id>]         print a session's scrollback and screen, or
@@ -87,8 +87,8 @@ fn list() -> Result<()> {
     match daemon::reply(&mut conn)? {
         server::Message::Sessions(sessions) => {
             for session in sessions {
-                let (addr, name, clients) = (session.addr, session.name, session.clients);
-                println!("{}:{}\t{name}\t{clients}", addr.group, addr.id);
+                let (addr, name) = (session.addr, session.name);
+                println!("{}:{}\t{name}", addr.group, addr.id);
             }
             Ok(())
         }

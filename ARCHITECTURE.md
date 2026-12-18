@@ -16,7 +16,7 @@
 ```
 src/          rmx（唯一的二进制）：CLI、attach 循环、popup 宿主、`rmx daemon`
 rmx-proto/    包与编解码，见 PROTOCOL.md。no_std，无 IO
-rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；Conn；定义 Vt trait
+rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；Conn；定义 Vt trait；分辨终端发来的按键与报告
 rmx-vt/       libghostty-vt 的薄封装，实现 Vt trait：feed、resize、快照、history
 rmx-daemon/   控制线程、session 线程、PTY；由 `rmx daemon` 进入。平台差异全在 `src/sys/`
 xtask/        cargo xtask：ci、doctor
@@ -39,7 +39,6 @@ xtask/        cargo xtask：ci、doctor
 impl Control {
     fn process<'a>(&'a mut self, packet: &'a [u8]) -> Outcome<'a>;
     fn answer(&mut self, packet: &[u8]) -> Vec<u8>;                // session 转来的问题
-    fn clients(&mut self, addr: SessionAddr, count: u16);
     fn used(&mut self, addr: SessionAddr);                         // 有连接成了 client
     fn exited(&mut self, addr: SessionAddr);
 }   // Step::{Next, Open { addr, name, start: Option<Start> }, Close}
@@ -68,7 +67,7 @@ IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交�
 
 `Control` 只按地址记账，不持有 session 线程的句柄：句柄由 daemon 按地址自己存放。启动不是 `process` 中途等待的结果，而是它返回的决定：要启动的 session 在同一次调用里就已加入注册表，`Step::Open` 带上 `start`，daemon 先启动线程、存下句柄，再交出连接。下一个 `Open` 因此一定能找到它，查找与启动仍是一步。启动失败与其他结束没有区别：线程起不来时 daemon 回 `Error(Spawn)`，`Exited` 照常到来，`exited` 把它从注册表里去掉。group 不单独存储：它就是带同一组名的 session 集合，新 ID 是组内最大 ID 加一。
 
-`Client` 在等 `Sessions` 期间先攒住用户敲的字节，知道去哪之后跟在 `Open` 后面发出；新建与 popup 选中的切换不需要等，`Open` 之后的 `Input` 本来就会被 daemon 交给新 session。等待期间 client 照常读键盘与信号，只有 popup 会阻塞它。按键与前缀键（`src/prefix.rs`）留在二进制里：`Client` 只知道"切到下一个 session"，不知道是哪个键。
+`Client` 在等 `Sessions` 期间先攒住用户敲的字节，知道去哪之后跟在 `Open` 后面发出；新建与 popup 选中的切换不需要等，`Open` 之后的 `Input` 本来就会被 daemon 交给新 session。等待期间 client 照常读键盘与信号，只有 popup 会阻塞它。前缀键（`src/prefix.rs`）留在二进制里：`Client` 只知道"切到下一个 session"，不知道是哪个键。终端发来的字节哪些是按键、哪些是终端自己发的报告，由 `rmx_core::terminal` 分辨，前缀键与 session 的 leader 规则共用它。
 
 `Conn<S>` 是字节流上的包：两段缓冲，`fill` 读一次、`flush` 写到空或 `WouldBlock`，`raw`/`skip` 取包，`send`/`send_raw` 排包。状态机不认识它。
 
@@ -83,9 +82,9 @@ IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交�
 
 session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面的包。session 结束时，它给名下的连接发 `Exited`，再把它们还给控制线程。
 
-线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Clients, Used, Returned, Ask, Exited}`。热路径（`Input`、`Output`）不产生任何一条。控制线程回答转来的问题用 `Control::answer`，它只认 `List`、`Rename`。
+线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Returned, Ask, Used, Exited}`。热路径（`Input`、`Output`）不产生任何一条。控制线程回答转来的问题用 `Control::answer`，它只认 `List`、`Rename`。
 
-控制线程从不等 session：它需要的 session 状态由 session 在变化时推来，存一份镜像：client 数，以及哪个 session 最近被使用。"使用"指一条连接成为 client（`Step::Joined`），而不是 `Open`：只为查看或结束一个 session 而打开它，不改变 `rmx attach <group>` 会去哪里。镜像与问题走同一条有序通道，session 在发出任何 `Event` 之前先推最新的 client 数，所以控制线程回答 `List` 时，镜像已经包含了提问的连接。
+控制线程从不等 session，也不保存 session 线程里的状态：session 只在事情发生时通知它（`Used`、`Exited`），通知与转来的问题走同一条通道，按发生的顺序到达。"使用"指一条连接成为 client（`Step::Joined`），而不是 `Open`：只为查看或结束一个 session 而打开它，不改变 `rmx attach <group>` 会去哪里。
 
 **慢 client**：积压超过 4 MiB 的 client 进入 lagging，不再收到输出；积压清空后补一份快照。与 Pause 之后再 Resume 是同一个机制，所以缓冲有界，而慢的 client 既不拖慢 PTY，也不会被断开。
 
@@ -166,4 +165,4 @@ CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test），GitHub Actions �
 
 - **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（单向通道）、`attach`/`ls`/`kill`/`rename`/`switch`。
 - **暂不实现**：热升级与状态导出/导入、fd store、systemd socket activation、`events` 流、`--wait`、popup 回复通道、前缀键配置、macOS、模糊测试与基准。
-- **已知不足**：终端对查询的应答也算"输入"，多个 client 同时 attach 时 leader 可能因此易手；被拆在两次 read 之间的 kitty 前缀序列不会被识别。
+- **已知不足**：被拆在两次 read 之间的 kitty 前缀序列不会被识别。

@@ -22,7 +22,6 @@ pub struct Control {
 struct Entry {
     /// Shown to the user; says nothing about which session this is.
     name: String,
-    clients: u16,
     /// When a connection last became a client, by `clock`; 0 if none did.
     used: u64,
 }
@@ -125,13 +124,6 @@ impl Control {
         send
     }
 
-    /// A session's number of clients changed.
-    pub fn clients(&mut self, addr: SessionAddr<'_>, count: u16) {
-        if let Ok(entry) = self.entry(addr) {
-            entry.clients = count;
-        }
-    }
-
     /// A connection became a client of a session: it is the one of its
     /// group used last.
     pub fn used(&mut self, addr: SessionAddr<'_>) {
@@ -198,7 +190,6 @@ impl Control {
         let id = last.map_or(0, |last| last + 1);
         let entry = Entry {
             name: String::new(),
-            clients: 0,
             used: 0,
         };
         sessions.insert(id, entry);
@@ -225,7 +216,6 @@ impl Control {
             sessions.iter().map(move |(&id, entry)| SessionInfo {
                 addr: SessionAddr { group, id },
                 name: &entry.name,
-                clients: entry.clients,
             })
         });
         sessions.collect()

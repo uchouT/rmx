@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send `ctrl-b`; recognized under the kitty keyboard protocol too
 - Popups: any command can borrow the terminal and switch the client with
   `rmx switch`; `fzf` by default, `$RMX_POPUP` to change it
+- Several terminals can attach to one session: its size follows the one the
+  user last typed, clicked or pasted in, and only that terminal answers the
+  program's queries
 - Reattaching redraws the screen and up to 10,000 lines of scrollback
 - A new session starts where the client was started, or with `ctrl-b c`
   where the current session's shell is

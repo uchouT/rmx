@@ -130,9 +130,6 @@ impl Daemon {
         let mut ended = false;
         while let Ok(event) = self.session_events.try_recv() {
             match event {
-                Event::Clients { group, id, count } => {
-                    self.state.clients(SessionAddr { group: &group, id }, count);
-                }
                 Event::Returned { conn, dir } => self.adopt(conn, dir),
                 Event::Used { group, id } => self.state.used(SessionAddr { group: &group, id }),
                 Event::Ask {

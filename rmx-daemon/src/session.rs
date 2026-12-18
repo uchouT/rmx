@@ -55,11 +55,6 @@ pub(crate) enum Command {
 
 /// What a session sends the control thread.
 pub(crate) enum Event {
-    Clients {
-        group: String,
-        id: u32,
-        count: u16,
-    },
     /// A connection which has no current session any more.
     Returned {
         conn: ClientConn,
@@ -216,8 +211,6 @@ struct Session<'a> {
 
     state: State,
     conns: BTreeMap<ConnId, ClientConn>,
-    /// The number of clients the control thread was told last.
-    reported: usize,
     /// A connection asked for the session to be ended.
     killed: bool,
 }
@@ -259,7 +252,6 @@ impl<'a> Session<'a> {
             more_output: false,
             state: State::new(addr, terminal, size),
             conns: BTreeMap::new(),
-            reported: 0,
             killed: false,
         })
     }
@@ -365,11 +357,10 @@ impl<'a> Session<'a> {
             Read::Leaving => {
                 let _ = self.poll.registry().deregister(conn.stream_mut());
                 let dir = self.dir();
-                self.tell(Event::Returned { conn, dir });
+                let _ = self.control.post(Event::Returned { conn, dir });
             }
             Read::Gone => self.gone(id),
         }
-        self.report_clients();
     }
 
     /// Carries out what a connection has sent.
@@ -393,7 +384,7 @@ impl<'a> Session<'a> {
                     Step::Input => self.write_input(),
                     Step::Joined => {
                         let (group, id) = (self.addr.group.to_owned(), self.addr.id);
-                        self.tell(Event::Used { group, id });
+                        let _ = self.control.post(Event::Used { group, id });
                     }
                     Step::Kill => self.killed = true,
                     Step::Ask => self.ask(id, packet),
@@ -426,7 +417,6 @@ impl<'a> Session<'a> {
             self.conns.insert(id, conn);
         } else {
             self.gone(id);
-            self.report_clients();
         }
     }
 
@@ -443,10 +433,10 @@ impl<'a> Session<'a> {
     }
 
     /// Passes a packet on to the control thread, which answers it.
-    fn ask(&mut self, conn: ConnId, packet: &[u8]) {
+    fn ask(&self, conn: ConnId, packet: &[u8]) {
         let (group, id) = (self.addr.group.to_owned(), self.addr.id);
         let packet = packet.to_owned();
-        self.tell(Event::Ask {
+        let _ = self.control.post(Event::Ask {
             group,
             id,
             conn,
@@ -454,28 +444,8 @@ impl<'a> Session<'a> {
         });
     }
 
-    /// Tells the control thread `event`, and before that the number of
-    /// clients if it changed: what the control thread makes of the event, a
-    /// list it answers for one, has to count them as they are now.
-    fn tell(&mut self, event: Event) {
-        self.report_clients();
-        let _ = self.control.post(event);
-    }
-
     fn resize(&self, size: Option<Size>) {
         resize(self.master.as_ref(), size);
-    }
-
-    /// Tells the control thread how many clients there are, if that changed.
-    fn report_clients(&mut self) {
-        let clients = self.state.clients();
-        if clients == self.reported {
-            return;
-        }
-        self.reported = clients;
-        let count = clients.try_into().unwrap_or(u16::MAX);
-        let (group, id) = (self.addr.group.to_owned(), self.addr.id);
-        let _ = self.control.post(Event::Clients { group, id, count });
     }
 
     /// Reads up to `budget` bytes of the process's output. The PTY is read
@@ -516,10 +486,7 @@ impl<'a> Session<'a> {
                 gone.push(id);
             }
         }
-        if !gone.is_empty() {
-            gone.into_iter().for_each(|id| self.gone(id));
-            self.report_clients();
-        }
+        gone.into_iter().for_each(|id| self.gone(id));
     }
 
     fn write_input(&mut self) {
@@ -581,7 +548,7 @@ impl<'a> Session<'a> {
             }
             let _ = self.poll.registry().deregister(conn.stream_mut());
             let dir = self.dir();
-            self.tell(Event::Returned { conn, dir });
+            let _ = self.control.post(Event::Returned { conn, dir });
         }
     }
 }

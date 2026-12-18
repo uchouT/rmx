@@ -7,6 +7,7 @@ use rmx_proto::client::{self, Format, Size};
 use rmx_proto::server::{self, Exit};
 use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
+use crate::terminal;
 use crate::{push, push_output};
 
 /// A client with more than this queued stops receiving output until it has
@@ -192,17 +193,20 @@ impl<V: Vt> Session<V> {
                 Outcome::default()
             }
             client::Message::Input(bytes) => {
+                // Every client's terminal answers the queries of the session's
+                // process; only the leader's answers are passed on. A client
+                // the user does something in takes the lead.
+                let mut resize = None;
+                if self.client(id).is_some() && self.leader != Some(id) {
+                    if !terminal::by_user(bytes) {
+                        return Outcome::default();
+                    }
+                    self.leader = Some(id);
+                    resize = self.follow_leader();
+                }
                 if self.input.len() + bytes.len() <= MAX_INPUT {
                     self.input.extend_from_slice(bytes);
                 }
-                // Whichever client types leads.
-                let resize = match self.client(id) {
-                    Some(_) => {
-                        self.leader = Some(id);
-                        self.follow_leader()
-                    }
-                    None => None,
-                };
                 let (send, then) = (Vec::new(), Step::Input);
                 Outcome { send, resize, then }
             }
@@ -294,12 +298,6 @@ impl<V: Vt> Session<V> {
     /// process is gone and they are dropped.
     pub fn wrote(&mut self, n: usize) {
         self.input.drain(..n.min(self.input.len()));
-    }
-
-    /// Number of clients.
-    pub fn clients(&self) -> usize {
-        let clients = self.conns.values().filter(|peer| peer.client.is_some());
-        clients.count()
     }
 
     /// The session's process has exited: what every connection is told.

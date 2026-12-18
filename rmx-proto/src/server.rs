@@ -43,8 +43,6 @@ pub enum Message<'a> {
 pub struct SessionInfo<'a> {
     pub addr: SessionAddr<'a>,
     pub name: &'a str,
-    /// Number of clients.
-    pub clients: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -146,20 +144,18 @@ impl<'a> Packet<'a> for Message<'a> {
 
 impl<'a> SessionInfo<'a> {
     fn size(&self) -> usize {
-        self.addr.size() + str_size(self.name) + 2
+        self.addr.size() + str_size(self.name)
     }
 
     fn write(&self, w: &mut Writer<'_>) {
         self.addr.write(w);
         w.str(self.name);
-        w.u16(self.clients);
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
         Ok(Self {
             addr: SessionAddr::read(r)?,
             name: r.str()?,
-            clients: r.u16()?,
         })
     }
 }

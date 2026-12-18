@@ -13,6 +13,7 @@ pub mod client;
 pub mod conn;
 pub mod control;
 pub mod session;
+pub mod terminal;
 
 use rmx_proto::{MAX_PAYLOAD, Packet, server};
 

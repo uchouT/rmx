@@ -23,12 +23,12 @@ paused. Every other packet either is about the current session and does not
 name it, or is a question to the daemon and does not touch it.
 
 A connection is a **client** of its current session from its first `Resume`
-until it leaves the session. Only clients are counted, and only clients have
-a say in the size of the PTY:
+until it leaves the session. Only clients have a say in the size of the PTY:
 
 - The PTY has the terminal size of one client, the **leader**.
-- The first client of a session leads. After that, whichever client sends
-  `Input` leads.
+- The first client of a session leads. After that, a client leads once the
+  user does something in its terminal: presses a key, a mouse button, or
+  pastes.
 - When the leader leaves, the client which has been there longest leads.
 
 A session is **used** when a connection becomes a client of it. Opening a
@@ -172,9 +172,16 @@ and, if it led, the leader.
 
 ### Input
 
-Bytes for the session's process, written to the PTY unchanged. A client which
-sends input becomes the leader. A connection which is not a client may send
-input as well; it does not lead.
+Bytes for the session's process, written to the PTY unchanged.
+
+A terminal sends some bytes on its own: answers to the queries of the
+session's process, reports of focus and of the mouse moving, keys being
+released. Every client's terminal answers the same queries, so these are
+written only if the leader sent them. Input from another client is dropped if
+it holds nothing else, and makes that client the leader if it does.
+
+A connection which is not a client may send input as well. It is written
+unchanged, and the connection does not lead.
 
 ### Resize
 
@@ -227,7 +234,6 @@ The answer to `List`. Each entry is:
 |---|---|---|
 | address | `address` | |
 | name | `string` | The display name; may be empty |
-| clients | `u16` | The number of clients |
 
 Entries are ordered by group name, then id.
 
