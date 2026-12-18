@@ -1,0 +1,16 @@
+#!/bin/sh
+# rmx-select: picks a session with fzf, previewing its screen.
+#
+# As a popup (RMX_POPUP=rmx-select) it has the client switch to the session;
+# anywhere else it attaches to it. Enter opens the session picked; ctrl-n
+# opens a new session in the group typed. Needs fzf 0.38 or later.
+
+export RMX="${RMX:-rmx}"
+if [ -n "$RMX_RESULT_FD" ]; then open=switch; else open=attach; fi
+
+"$RMX" ls | fzf --reverse --delimiter='\t' --prompt='rmx> ' \
+    --header='enter: open · ctrl-n: new session in the group typed' \
+    --preview='"$RMX" history --vt --screen {1}' \
+    --preview-window=down,70%,follow \
+    --bind="enter:become(\"\$RMX\" $open {1})" \
+    --bind="ctrl-n:become(\"\$RMX\" $open {q}:+)"
