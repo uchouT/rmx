@@ -155,7 +155,7 @@ mio 循环的规则：
 | 往返 | VT 快照：序列化后喂给第二个终端，再次快照，结果一致 |
 | 集成 | 临时 `XDG_RUNTIME_DIR` 下的真实 daemon 与 PTY：attach、切换、popup、kill |
 
-CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test）。
+CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test），GitHub Actions 在 Linux 与 macOS 上各跑一遍（`.github/workflows/ci.yml`）。推送 `v*` tag 即发布（`release.yml`）：按 `CHANGELOG.md` 中该版本的一节建 release，附上 Linux（musl，静态）与 macOS 的 x86_64、aarch64 二进制。带后缀的 tag（如 `v0.1.0-rc.1`）是给人试用的预发布，可以没有 changelog 条目。
 
 ## v1 范围
 
