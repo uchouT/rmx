@@ -1,7 +1,7 @@
 //! An attached client's side: what it asks of the daemon, and what it makes
 //! of the answers. What the user pressed to ask is the caller's business.
 
-use rmx_proto::client::{self, Size, Spawn};
+use rmx_proto::client::{self, Place, Size, Spawn, Target};
 use rmx_proto::server::{self, Exit, SessionInfo};
 use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
@@ -25,16 +25,18 @@ pub struct Client {
     moving: Option<Move>,
     /// Typed while a move waits, for wherever it leads.
     held: Vec<u8>,
+    /// What becomes of the client if the last open fails.
+    on_failure: Failure,
 }
 
-/// A session to open.
-#[derive(Debug, Clone, Copy)]
-pub enum Target<'a> {
-    Session(SessionAddr<'a>),
-    /// The group's session used last, or a new one if it has none.
-    Group(&'a str),
-    /// A new one in the group.
-    New(&'a str),
+enum Failure {
+    /// It goes back to the current session.
+    Return,
+    /// It is done: there is nowhere to go back to.
+    End,
+    /// It is done: the current session ended, and the open was for another
+    /// of its group.
+    Exited(Exit),
 }
 
 /// A session to open, named by where it is from the current one.
@@ -64,9 +66,11 @@ pub enum Step<'a> {
     /// The session opened last is the current one, and its screen follows:
     /// reset the terminal.
     Opened,
-    /// The current session has ended; there is none now.
+    /// The current session has ended, and its group with it; there is no
+    /// current session now.
     Exited(Exit),
-    /// The daemon refused an open; there is no current session.
+    /// The daemon refused an open, and there is no session to go back to;
+    /// there is no current session.
     Failed(server::Error),
     /// The packet makes no sense here: close the connection.
     Invalid,
@@ -84,6 +88,7 @@ impl Client {
             listing: 0,
             moving: None,
             held: Vec::new(),
+            on_failure: Failure::End,
         }
     }
 
@@ -93,11 +98,12 @@ impl Client {
         Some(SessionAddr { group, id: *id })
     }
 
-    /// Opens `target` and has its output flow. A session this starts starts
-    /// in `dir`, or where the session left is if `dir` is empty.
-    pub fn open(&mut self, target: Target<'_>, dir: &str) -> Vec<u8> {
+    /// Opens the session at `place` and has its output flow. A session this
+    /// starts starts in `dir`, or where the session left is if `dir` is
+    /// empty.
+    pub fn open(&mut self, place: Place<'_>, dir: &str) -> Vec<u8> {
         let mut send = Vec::new();
-        self.push_open(&mut send, target, dir);
+        self.push_open(&mut send, place, dir);
         send
     }
 
@@ -114,7 +120,7 @@ impl Client {
         };
         if to == Move::NewSession {
             let group = group.clone();
-            self.push_open(&mut send, Target::New(&group), "");
+            self.push_open(&mut send, Place::New(&group), "");
         } else {
             // Which session that is, only the daemon knows.
             push(&mut send, &client::Message::List);
@@ -122,6 +128,16 @@ impl Client {
             self.moving = Some(to);
         }
         send
+    }
+
+    /// How the current session ended, while the client looks for another of
+    /// its group. The daemon exits with the last session, so it may hang up
+    /// meanwhile.
+    pub fn exited(&self) -> Option<Exit> {
+        match self.on_failure {
+            Failure::Exited(exit) => Some(exit),
+            _ => None,
+        }
     }
 
     /// What the user typed, for the session.
@@ -166,26 +182,81 @@ impl Client {
             server::Message::Opened { .. } if self.opening == 0 => Step::Invalid,
             server::Message::Opened { addr, .. } => {
                 self.opening -= 1;
+                self.on_failure = Failure::Return;
                 self.current = Some((addr.group.to_owned(), addr.id));
                 match self.opening {
                     0 => Step::Opened,
                     _ => Step::Next,
                 }
             }
+            server::Message::Error(error) if self.opening == 0 => Step::Failed(error),
             server::Message::Error(error) => {
-                self.opening = self.opening.saturating_sub(1);
-                Step::Failed(error)
+                self.opening -= 1;
+                return self.failed(error);
             }
             // From a session left behind.
-            server::Message::Output(_) | server::Message::Exited(_) if self.opening > 0 => {
+            server::Message::Output(_) | server::Message::Exited(_) | server::Message::Go(_)
+                if self.opening > 0 =>
+            {
                 Step::Next
             }
             server::Message::Output(bytes) => Step::Show(bytes),
-            server::Message::Exited(exit) => Step::Exited(exit),
+            server::Message::Exited(exit) => return self.move_on(exit),
+            server::Message::Go(place) => return self.go(place),
             server::Message::Sessions(sessions) => return self.listed(&sessions),
             server::Message::Ok | server::Message::Text(_) => Step::Invalid,
         };
         Outcome::step(then)
+    }
+
+    /// The current session ended: on to the one of its group used last, if
+    /// there is one.
+    fn move_on<'a>(&mut self, exit: Exit) -> Outcome<'a> {
+        let Some((group, _)) = self.current.clone() else {
+            return Outcome::step(Step::Exited(exit));
+        };
+        let mut send = Vec::new();
+        self.push_open(&mut send, Place::Last(&group), "");
+        self.on_failure = Failure::Exited(exit);
+        let then = Step::Next;
+        Outcome { send, then }
+    }
+
+    /// An open failed, which left the client without a current session.
+    fn failed<'a>(&mut self, error: server::Error) -> Outcome<'a> {
+        let mut send = Vec::new();
+        // A later open decides where the client ends up.
+        if self.opening > 0 {
+            return Outcome::step(Step::Next);
+        }
+        let missing = matches!(
+            error,
+            server::Error::NoGroup | server::Error::NoSession | server::Error::Spawn { .. }
+        );
+        let then = match std::mem::replace(&mut self.on_failure, Failure::End) {
+            Failure::Exited(exit) => Step::Exited(exit),
+            // The session to go to is not there: back to the one left.
+            Failure::Return if missing => match self.current.clone() {
+                Some((group, id)) => {
+                    let addr = SessionAddr { group: &group, id };
+                    self.push_open(&mut send, Place::Session(addr), "");
+                    Step::Next
+                }
+                None => Step::Failed(error),
+            },
+            Failure::Return | Failure::End => Step::Failed(error),
+        };
+        Outcome { send, then }
+    }
+
+    /// Someone switched the client to the session at `place`.
+    fn go<'a>(&mut self, place: Place<'_>) -> Outcome<'a> {
+        let mut send = Vec::new();
+        if Some(place) != self.current().map(Place::Session) {
+            self.push_open(&mut send, place, "");
+        }
+        let then = Step::Next;
+        Outcome { send, then }
     }
 
     /// The answer to a list: the move which waited for it is made.
@@ -207,7 +278,7 @@ impl Client {
 
     /// The session `to` leads to from the current one, going around at the
     /// ends; `None` if there is no other.
-    fn neighbor<'s>(&self, sessions: &[SessionInfo<'s>], to: Move) -> Option<Target<'s>> {
+    fn neighbor<'s>(&self, sessions: &[SessionInfo<'s>], to: Move) -> Option<Place<'s>> {
         let (group, id) = self.current.as_ref()?;
         let forward = matches!(to, Move::NextSession | Move::NextGroup);
         match to {
@@ -216,7 +287,7 @@ impl Client {
                 let addrs: Vec<SessionAddr<'s>> = in_group.map(|s| s.addr).collect();
                 let at = addrs.iter().position(|addr| addr.id == *id)?;
                 let next = addrs.get(around(addrs.len(), at, forward)?)?;
-                Some(Target::Session(*next))
+                Some(Place::Session(*next))
             }
             Move::NextGroup | Move::PreviousGroup => {
                 // Sessions come ordered by group.
@@ -224,24 +295,19 @@ impl Client {
                 groups.dedup();
                 let at = groups.iter().position(|g| g == group)?;
                 let next = groups.get(around(groups.len(), at, forward)?)?;
-                Some(Target::Group(next))
+                Some(Place::Group(next))
             }
             Move::NewSession => None,
         }
     }
 
-    fn push_open(&mut self, send: &mut Vec<u8>, target: Target<'_>, dir: &str) {
+    fn push_open(&mut self, send: &mut Vec<u8>, place: Place<'_>, dir: &str) {
         let spawn = Spawn {
             size: self.size,
             dir,
             env: &self.env,
         };
-        let target = match target {
-            Target::Session(addr) => client::Target::Session(addr),
-            Target::Group(group) => client::Target::Group(group, spawn),
-            Target::New(group) => client::Target::New(group, spawn),
-        };
-        push(send, &client::Message::Open(target));
+        push(send, &client::Message::Open(Target::new(place, spawn)));
         push(send, &client::Message::Resume(self.size));
         self.opening += 1;
         // A move which waits is overtaken; what was held for it goes here.

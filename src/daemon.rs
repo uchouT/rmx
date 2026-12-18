@@ -54,6 +54,16 @@ pub fn reply(conn: &mut DaemonConn) -> Result<server::Message<'_>> {
     conn.recv()?.context("the daemon sent nothing")
 }
 
+/// Waits for the answer to a packet which says no more than whether it
+/// worked, and fails if it did not.
+pub fn check(conn: &mut DaemonConn) -> Result<()> {
+    match reply(conn)? {
+        server::Message::Ok | server::Message::Opened { .. } => Ok(()),
+        server::Message::Error(error) => Err(error.into()),
+        reply => bail!("unexpected reply {reply:?}"),
+    }
+}
+
 /// Starts a daemon and waits until it accepts connections, or has given up
 /// because there is one already.
 fn start() -> Result<()> {

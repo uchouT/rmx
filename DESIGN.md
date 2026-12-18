@@ -5,7 +5,7 @@
 - **直通，不重绘**：程序输出原样到达外层终端，rmx 不翻译、不合成。
 - **只做持久化 + 组 + 切换**：分屏、布局、渲染交给终端 emulator 和窗口管理器。
 - **不绑定终端 emulator**：前缀键在 client 内截获，任何终端、ssh 下都能用。
-- **可组合**：选择器等 UI 是普通程序，只用公开接口；默认的选择器就是 `rmx ls | fzf | rmx switch`。
+- **可组合**：选择器等 UI 是普通程序，只用公开接口；默认的选择器就是 `rmx ls | fzf | rmx attach`。
 - **对被持久化的进程透明**：窗口里的程序只看到一个普通终端。
 
 ## 架构
@@ -57,8 +57,11 @@ attach  connect(rmx.sock) → Open(target) Resume(size)（一次写出）
 kill    Open(target) Kill → 连接交给窗口线程 → Opened → 窗口结束 → Exited
 history Open(target) History → 连接交给窗口线程 → Opened → Text… → Ok
         窗口线程就地从 VT 取出；连接不成为 client，窗口也不算被使用
-popup   [Pause] → 借出 tty → popup 写 "switch <target>\n" → 退出 → 收回 tty
-        → 切换，或 [Resume] → 快照
+popup   [Pause] → 借出 tty → popup 里的 rmx attach 写 "switch <target>\n"
+        → 退出 → 收回 tty → 切换，或 [Resume] → 快照
+嵌套    session 里的 rmx attach：Open(当前) Switch(target) → Ok；
+        leader 收到 Go(target) → 切换
+结束    Exited → Open(Last group) → 组内上次用过的 session，或 Error → 退出
 ```
 
 协议见 [PROTOCOL.md](PROTOCOL.md)：每条连接有一个当前窗口，由 `Open` 设定；其余的包要么作用于当前窗口，要么是不涉及它的询问。包可以连着发，不必等回复。popup 结果通道为文本行。

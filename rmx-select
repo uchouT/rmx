@@ -1,16 +1,19 @@
 #!/bin/sh
-# rmx-select: picks a session with fzf, previewing its screen.
-#
-# As a popup (RMX_POPUP=rmx-select) it has the client switch to the session;
-# anywhere else it attaches to it. Enter opens the session picked; ctrl-n
-# opens a new session in the group typed. Needs fzf 0.38 or later.
+# rmx-select: picks a session with fzf, previewing its screen, and attaches
+# to it. As a popup (RMX_POPUP=rmx-select), or inside a session, that has the
+# client switch. It starts on the session it runs in. Enter opens the session
+# picked; ctrl-n opens a new session in the group typed. Needs fzf 0.38 or
+# later.
 
 export RMX="${RMX:-rmx}"
-if [ -n "$RMX_RESULT_FD" ]; then open=switch; else open=attach; fi
+sessions=$("$RMX" ls) || exit
+# rmx ls marks the session this runs in.
+here=$(printf '%s\n' "$sessions" | awk -F '\t' '$3 == "*" { print NR }')
 
-"$RMX" ls | fzf --reverse --delimiter='\t' --prompt='rmx> ' \
+printf '%s' "$sessions" | fzf --reverse --delimiter='\t' --prompt='rmx> ' \
     --header='enter: open · ctrl-n: new session in the group typed' \
     --preview='"$RMX" history --vt --screen {1}' \
     --preview-window=down,70%,follow \
-    --bind="enter:become(\"\$RMX\" $open {1})" \
-    --bind="ctrl-n:become(\"\$RMX\" $open {q}:+)"
+    --bind="load:pos(${here:-1})" \
+    --bind='enter:become("$RMX" attach {1})' \
+    --bind='ctrl-n:become("$RMX" attach {q}:+)'

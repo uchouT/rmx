@@ -68,6 +68,7 @@ From the client:
 | 0x13 | [`Resize`](#resize) | `size` | |
 | 0x14 | [`Kill`](#kill) | | |
 | 0x15 | [`History`](#history) | `u8` format, `u32` scrollback | `Text`, then `Ok`; or `Error` |
+| 0x16 | [`Switch`](#switch) | place | `Ok` or `Error` |
 
 From the daemon:
 
@@ -80,25 +81,26 @@ From the daemon:
 | 0x85 | [`Text`](#text) | `bytes` |
 | 0x90 | [`Output`](#output) | `bytes` |
 | 0x91 | [`Exited`](#exited) | `u8` kind, `i32` value |
+| 0x92 | [`Go`](#go) | place |
 
 ## Rules
 
 1. **No waiting.** The client may send packets back to back, without reading
    in between. `Open` followed by `Resume`, or by `Kill`, is one write.
-2. **Answers come in order.** `Open`, `List`, `Rename` and `History` are
-   answered in the order they were sent: `History` by any number of `Text`
-   and then `Ok`, the others by exactly one packet. No other packet is
-   answered.
+2. **Answers come in order.** `Open`, `List`, `Rename`, `History` and
+   `Switch` are answered in the order they were sent: `History` by any number
+   of `Text` and then `Ok`, the others by exactly one packet. No other packet
+   is answered.
 3. **`Open` leaves first.** The connection leaves its current session before
    the daemon looks for the next one. If the `Open` fails, the connection has
    no current session.
 4. **Nowhere to go, nothing happens.** When the connection has no current
    session, `Resume`, `Pause`, `Input`, `Resize` and `Kill` are dropped, and
-   `History` is answered by `Error` `NoSession`. So is whatever a client sent
-   behind an `Open` which failed.
+   `History` and `Switch` are answered by `Error` `NoSession`. So is whatever
+   a client sent behind an `Open` which failed.
 5. **Old output is told apart by position.** Between sending `Open` and
-   reading its answer, a client may still receive `Output` and `Exited` from
-   the session it is leaving, and should drop them. Nothing from the new
+   reading its answer, a client may still receive `Output`, `Exited` and `Go`
+   from the session it is leaving, and should drop them. Nothing from the new
    session comes before `Opened`.
 6. **The daemon does not hang up.** It closes a connection only after a
    packet it cannot make sense of, see [Errors](#errors). A client is done
@@ -108,16 +110,19 @@ From the daemon:
 
 ### Open
 
-Makes a session the current one. The payload is a target, which says how to
-find it: a `u8` kind, then the fields of that kind.
+Makes a session the current one. The payload is a target: a place, which
+says how to find the session, then a spawn if the place may start one.
 
-| Kind | Target | Fields | The session is |
+A place is a `u8` kind, then the fields of that kind:
+
+| Kind | Place | Fields | The session is |
 |---|---|---|---|
 | 0 | Session | `address` | The one with that address. It must exist. |
-| 1 | Group | `string` group, spawn | The session of the group used last, or the one with the lowest id if none was used yet. If the group has no session, one is started. |
-| 2 | New | `string` group, spawn | One which is started now. |
+| 1 | Group | `string` group | The session of the group used last, or the one with the lowest id if none was used yet. If the group has no session, one is started. |
+| 2 | New | `string` group | One which is started now. |
+| 3 | Last | `string` group | The session of the group used last, as for Group. It must exist. |
 
-A spawn is what a session is started with:
+A spawn is what a session is started with, and follows Group and New:
 
 | Field | Type | |
 |---|---|---|
@@ -140,8 +145,8 @@ step in the daemon: two clients which open the same missing group at the same
 moment end up in the same session.
 
 Answered by `Opened`, after which the connection is paused, or by `Error`:
-`NoGroup` or `NoSession` for a session target which names nothing, `Spawn` if
-the session could not be started.
+`NoGroup` or `NoSession` for a Session or Last place which names nothing,
+`Spawn` if the session could not be started.
 
 ### List
 
@@ -218,6 +223,16 @@ session.
 Answered by `Text` packets, then `Ok`; or by `Error` `NoSession` when there is
 no current session.
 
+### Switch
+
+Asks the current session's leader to open the session at a place: the daemon
+sends it `Go`. A program inside the session uses it to move the terminal the
+user typed in, rather than attaching a client nested in it.
+
+Answered by `Ok` once `Go` is on its way, or by `Error`: `NoClient` when the
+session has no client, `NoSession` when there is no current session. What
+then becomes of the leader is not reported.
+
 ## From the daemon
 
 ### Opened
@@ -239,13 +254,13 @@ Entries are ordered by group name, then id.
 
 ### Ok
 
-The answer to a `Rename` which worked, and the end of the answer to a
-`History`.
+The answer to a `Rename` or a `Switch` which worked, and the end of the
+answer to a `History`.
 
 ### Error
 
-The answer to an `Open`, a `Rename` or a `History` which did not work, or the
-last packet before the daemon closes a connection.
+The answer to an `Open`, a `Rename`, a `History` or a `Switch` which did not
+work, or the last packet before the daemon closes a connection.
 
 | Code | Name | Meaning | Detail |
 |---|---|---|---|
@@ -255,6 +270,7 @@ last packet before the daemon closes a connection.
 | 3 | Invalid | The packet is malformed | 0 |
 | 4 | Spawn | The session's process could not be started | The errno |
 | 5 | Unsupported | The packet's type is unknown | The type |
+| 6 | NoClient | The session has no client | 0 |
 
 A client should treat a code it does not know as an error.
 
@@ -279,6 +295,11 @@ current session afterwards.
 |---|---|
 | 0 | The exit status |
 | 1 | The signal which killed the process |
+
+### Go
+
+Someone asked, with `Switch`, for the client to open the session at the
+place. The client opens it as one the user picked, with a spawn of its own.
 
 ## Errors
 
@@ -329,7 +350,7 @@ Looking up the neighbours, then moving to one. Output keeps flowing until the
 ```
 > List
 < Output(<live output>)
-< Sessions(work:0 "" 1, work:1 "build" 0)
+< Sessions(work:0 "", work:1 "build")
 > Open(Session work:1)  Resume(100x30)
 < Output(<output of work:0 which was on its way; dropped by the client>)
 < Opened(work:1, "build")
@@ -364,11 +385,27 @@ Printing what a session shows, on a connection of its own:
   (the client closes the connection)
 ```
 
-The session a client is attached to ends, and the client moves on:
+The session a client is attached to ends, and the client moves on to the
+session of the group used last. Had the group no session left, the answer
+would be `Error` `NoGroup`, and the client would be done:
 
 ```
 < Exited(code 0)
-> Open(Session work:0)  Resume(100x30)
+> Open(Last "work")  Resume(100x30)
 < Opened(work:0, "")
+< Output(<the screen>)
+```
+
+A shell in session `work:1` asks for the terminal the user typed in to move
+to group `notes`, on a connection of its own:
+
+```
+> Open(Session work:1)  Switch(Group "notes")
+< Opened(work:1, "build")
+< Ok
+  (the client closes the connection; the leader of work:1 receives:)
+< Go(Group "notes")
+> Open(Group "notes", 100x30, "TERM=xterm-kitty\0")  Resume(100x30)
+< Opened(notes:0, "")
 < Output(<the screen>)
 ```

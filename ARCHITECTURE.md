@@ -52,11 +52,11 @@ impl<V: Vt> Session<V> {
     fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome;  // 积压过多则 lagging，清空则补快照
     fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);      // 发往 PTY 的输入
     fn exited(&self, exit: Exit) -> Vec<u8>;
-}   // Outcome 另有 resize；Step::{Next, Input, Joined, Kill, Ask, Wait, Leave, Close}
+}   // Outcome 另有 resize；Step::{Next, Input, Joined, Kill, Tell { conn, send }, Ask, Wait, Leave, Close}
 
 impl Client {
     fn process<'a>(&mut self, packet: &'a [u8]) -> Outcome<'a>;
-    fn open(&mut self, target: Target, dir: &str) -> Vec<u8>;
+    fn open(&mut self, place: Place, dir: &str) -> Vec<u8>;
     fn step(&mut self, to: Move) -> Vec<u8>;                       // 相邻的 session 或组，或新建
     fn input(&mut self, bytes: &[u8]) -> Vec<u8>;
     fn resize / pause / resume -> Vec<u8>;
@@ -79,8 +79,14 @@ IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交�
 | `List`、`Rename` | 直接回答 | 把包的字节转给控制线程，暂停读这条连接；收到回答的字节后写回连接，继续读。连接不动 |
 | `Resume` `Pause` `Input` `Resize` `Kill` | 丢弃 | 就地处理 |
 | `History` | 回 `Error(NoSession)` | 就地回答：`Vt::history` 一次取出，切成 `Text`，最后 `Ok`。连接不因此成为 client |
+| `Switch` | 回 `Error(NoSession)` | 就地处理：给 leader 的连接写一个 `Go`（`Step::Tell`），回 `Ok`；没有 client 则回 `Error(NoClient)` |
 
-session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面的包。session 结束时，它给名下的连接发 `Exited`，再把它们还给控制线程。
+session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面的包。session 结束时，它给名下的连接发 `Exited`，再把它们放进 `Event::Exited` 一起还给控制线程：控制线程先把 session 从注册表里去掉，再接收连接，所以这些连接接下来的 `Open(Last)` 不会再找到它。
+
+切换总由 client 自己发 `Open`，daemon 从不替 client 换 session：
+- session 结束后，`Client` 收到 `Exited` 就发 `Open(Last group)`，落到组内上次用过的 session；组已经空了，回答是 `Error(NoGroup)`，这时才以 `Step::Exited` 结束。"组内还有没有"由控制线程在同一步里判断，不先 `List` 再决定。
+- session 里的 `rmx attach X` 不嵌套：它在自己的连接上 `Open` 当前 session（`$RMX_SESSION`），再发 `Switch(X)`；session 线程把 `Go(X)` 写给 leader，leader 的 `Client` 像 popup 选中一样 `Open(X)`。敲下这条命令的终端就是 leader，所以动的正是它。X 不在时，leader 去而复返，见下一条。
+- 切换失败（目标不存在，或起不来）时，`Client` 回到原来的 session，不显示任何东西：popup、`h`/`l`、`Go` 走的都是这一条。原来的 session 也不在了，才以 `Step::Failed` 结束。失败该怎么收场记在 `Client` 里（回去、结束、或以那次退出结束），每次 `Open` 的回答按顺序到达，所以只看最后一次。
 
 线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Returned, Ask, Used, Exited}`。热路径（`Input`、`Output`）不产生任何一条。控制线程回答转来的问题用 `Control::answer`，它只认 `List`、`Rename`。
 
@@ -163,6 +169,6 @@ CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test），GitHub Actions �
 
 ## v1 范围
 
-- **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（单向通道）、`attach`/`ls`/`kill`/`rename`/`switch`。
+- **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（单向通道）、`attach`/`ls`/`kill`/`rename`/`history`；session 结束后落到组内的另一个 session，session 与 popup 里的 `attach` 切换终端。
 - **暂不实现**：热升级与状态导出/导入、fd store、systemd socket activation、`events` 流、`--wait`、popup 回复通道、前缀键配置、macOS、模糊测试与基准。
 - **已知不足**：被拆在两次 read 之间的 kitty 前缀序列不会被识别。

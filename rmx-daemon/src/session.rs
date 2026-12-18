@@ -70,13 +70,13 @@ pub(crate) enum Event {
         packet: Vec<u8>,
     },
     /// A connection became a client of the session.
-    Used {
-        group: String,
-        id: u32,
-    },
+    Used { group: String, id: u32 },
+    /// The session is gone. Its connections come with the news, so that
+    /// none of them finds the session again.
     Exited {
         group: String,
         id: u32,
+        conns: Vec<ClientConn>,
     },
 }
 
@@ -129,10 +129,11 @@ pub(crate) fn spawn(
     control: Control,
 ) -> io::Result<Handle> {
     // First: whatever fails from here on, the session's end is reported.
-    let ended = Ended {
+    let mut ended = Ended {
         group: addr.group.to_owned(),
         id: addr.id,
         control,
+        conns: Vec::new(),
     };
     let poll = Poll::new()?;
     let (handle, receiver) = Mailbox::new(poll.registry(), WAKE)?;
@@ -149,7 +150,7 @@ pub(crate) fn spawn(
             match Session::start(addr, size, dir, &env, poll, &receiver, &ended.control) {
                 Ok(mut session) => {
                     let exit = session.run();
-                    session.farewell(exit);
+                    ended.conns.extend(session.farewell(exit));
                 }
                 Err(e) => {
                     eprintln!("rmx: {}:{}: {e}", addr.group, addr.id);
@@ -166,12 +167,15 @@ struct Ended {
     group: String,
     id: u32,
     control: Control,
+    /// The session's connections, once they are told.
+    conns: Vec<ClientConn>,
 }
 
 impl Drop for Ended {
     fn drop(&mut self) {
         let (group, id) = (std::mem::take(&mut self.group), self.id);
-        let _ = self.control.post(Event::Exited { group, id });
+        let conns = std::mem::take(&mut self.conns);
+        let _ = self.control.post(Event::Exited { group, id, conns });
     }
 }
 
@@ -387,6 +391,8 @@ impl<'a> Session<'a> {
                         let _ = self.control.post(Event::Used { group, id });
                     }
                     Step::Kill => self.killed = true,
+                    Step::Tell { conn: to, send } if to == id => conn.send_raw(&send),
+                    Step::Tell { conn: to, send } => self.tell(to, &send),
                     Step::Ask => self.ask(id, packet),
                     Step::Wait => return Read::Stays,
                     Step::Leave => return Read::Leaving,
@@ -406,6 +412,14 @@ impl<'a> Session<'a> {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return Read::Gone,
             }
+        }
+    }
+
+    /// Sends packets to a connection other than the one being read.
+    fn tell(&mut self, id: ConnId, send: &[u8]) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.send_raw(send);
+            self.flush_client(id);
         }
     }
 
@@ -534,11 +548,12 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Tells every connection that the session is over, lets it take what is
-    /// still queued for it, and gives it back to the control thread.
-    fn farewell(&mut self, exit: Exit) {
+    /// Tells every connection that the session is over and lets it take what
+    /// is still queued for it. Returns them, for the control thread.
+    fn farewell(&mut self, exit: Exit) -> Vec<ClientConn> {
         let deadline = Instant::now() + FAREWELL;
         let exited = self.state.exited(exit);
+        let mut conns = Vec::new();
         for mut conn in std::mem::take(&mut self.conns).into_values() {
             conn.send_raw(&exited);
             while let Ok(false) = conn.flush() {
@@ -547,9 +562,9 @@ impl<'a> Session<'a> {
                 }
             }
             let _ = self.poll.registry().deregister(conn.stream_mut());
-            let dir = self.dir();
-            let _ = self.control.post(Event::Returned { conn, dir });
+            conns.push(conn);
         }
+        conns
     }
 }
 

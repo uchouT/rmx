@@ -12,6 +12,7 @@ const INPUT: u8 = 0x12;
 const RESIZE: u8 = 0x13;
 const KILL: u8 = 0x14;
 const HISTORY: u8 = 0x15;
+const SWITCH: u8 = 0x16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message<'a> {
@@ -40,6 +41,8 @@ pub enum Message<'a> {
         format: Format,
         scrollback: u32,
     },
+    /// Asks the session's leader to open the session at the place.
+    Switch(Place<'a>),
 }
 
 /// How the text of a history comes.
@@ -51,15 +54,27 @@ pub enum Format {
     Vt,
 }
 
-/// How to find the session to open.
+/// The session to open: where it is, and what to start it with if it is
+/// started there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target<'a> {
+    Session(SessionAddr<'a>),
+    Group(&'a str, Spawn<'a>),
+    New(&'a str, Spawn<'a>),
+    Last(&'a str),
+}
+
+/// How to find a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place<'a> {
     /// The one with this address, which must exist.
     Session(SessionAddr<'a>),
     /// The group's most recently used one, or a new one if it has none.
-    Group(&'a str, Spawn<'a>),
+    Group(&'a str),
     /// A new one in the group.
-    New(&'a str, Spawn<'a>),
+    New(&'a str),
+    /// The group's most recently used one, which must exist.
+    Last(&'a str),
 }
 
 /// What a session is started with.
@@ -95,6 +110,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Resize(_) => RESIZE,
             Self::Kill => KILL,
             Self::History { .. } => HISTORY,
+            Self::Switch(_) => SWITCH,
         }
     }
 
@@ -105,6 +121,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Resume(_) | Self::Resize(_) => Size::SIZE,
             Self::Input(bytes) => bytes.len(),
             Self::History { .. } => 1 + 4,
+            Self::Switch(place) => place.size(),
             Self::List | Self::Pause | Self::Kill => 0,
         }
     }
@@ -122,6 +139,7 @@ impl<'a> Packet<'a> for Message<'a> {
                 format.write(w);
                 w.u32(scrollback);
             }
+            Self::Switch(place) => place.write(w),
             Self::List | Self::Pause | Self::Kill => {}
         }
     }
@@ -143,45 +161,89 @@ impl<'a> Packet<'a> for Message<'a> {
                 format: Format::read(r)?,
                 scrollback: r.u32()?,
             },
+            SWITCH => Self::Switch(Place::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
 }
 
 impl<'a> Target<'a> {
-    fn size(&self) -> usize {
-        1 + match self {
-            Self::Session(addr) => addr.size(),
-            Self::Group(group, spawn) | Self::New(group, spawn) => str_size(group) + spawn.size(),
+    /// The target `place` names, with `spawn` if it may start a session.
+    pub fn new(place: Place<'a>, spawn: Spawn<'a>) -> Self {
+        match place {
+            Place::Session(addr) => Self::Session(addr),
+            Place::Group(group) => Self::Group(group, spawn),
+            Place::New(group) => Self::New(group, spawn),
+            Place::Last(group) => Self::Last(group),
         }
     }
 
-    fn write(&self, w: &mut Writer<'_>) {
+    fn place(&self) -> Place<'a> {
         match *self {
-            Self::Session(addr) => {
-                w.u8(0);
-                addr.write(w);
-            }
-            Self::Group(group, spawn) => {
-                w.u8(1);
-                w.str(group);
-                spawn.write(w);
-            }
-            Self::New(group, spawn) => {
-                w.u8(2);
-                w.str(group);
-                spawn.write(w);
-            }
+            Self::Session(addr) => Place::Session(addr),
+            Self::Group(group, _) => Place::Group(group),
+            Self::New(group, _) => Place::New(group),
+            Self::Last(group) => Place::Last(group),
+        }
+    }
+
+    fn spawn(&self) -> Option<&Spawn<'a>> {
+        match self {
+            Self::Group(_, spawn) | Self::New(_, spawn) => Some(spawn),
+            Self::Session(_) | Self::Last(_) => None,
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.place().size() + self.spawn().map_or(0, Spawn::size)
+    }
+
+    fn write(&self, w: &mut Writer<'_>) {
+        self.place().write(w);
+        if let Some(spawn) = self.spawn() {
+            spawn.write(w);
         }
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
-        match r.u8()? {
-            0 => Ok(Self::Session(SessionAddr::read(r)?)),
-            1 => Ok(Self::Group(r.str()?, Spawn::read(r)?)),
-            2 => Ok(Self::New(r.str()?, Spawn::read(r)?)),
-            _ => Err(DecodeError::Malformed("unknown target")),
+        Ok(match Place::read(r)? {
+            Place::Session(addr) => Self::Session(addr),
+            Place::Group(group) => Self::Group(group, Spawn::read(r)?),
+            Place::New(group) => Self::New(group, Spawn::read(r)?),
+            Place::Last(group) => Self::Last(group),
+        })
+    }
+}
+
+impl<'a> Place<'a> {
+    pub(crate) fn size(&self) -> usize {
+        1 + match self {
+            Self::Session(addr) => addr.size(),
+            Self::Group(group) | Self::New(group) | Self::Last(group) => str_size(group),
         }
+    }
+
+    pub(crate) fn write(&self, w: &mut Writer<'_>) {
+        w.u8(match self {
+            Self::Session(_) => 0,
+            Self::Group(_) => 1,
+            Self::New(_) => 2,
+            Self::Last(_) => 3,
+        });
+        match *self {
+            Self::Session(addr) => addr.write(w),
+            Self::Group(group) | Self::New(group) | Self::Last(group) => w.str(group),
+        }
+    }
+
+    pub(crate) fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(match r.u8()? {
+            0 => Self::Session(SessionAddr::read(r)?),
+            1 => Self::Group(r.str()?),
+            2 => Self::New(r.str()?),
+            3 => Self::Last(r.str()?),
+            _ => return Err(DecodeError::Malformed("unknown place")),
+        })
     }
 }
 

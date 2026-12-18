@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
 use rmx_core::client::{Move, Outcome, Step};
+use rmx_proto::client;
 use rmx_proto::server::{self, Exit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook_mio::v1_0::Signals;
@@ -45,13 +46,16 @@ const CLIENT_ENV: [&str; 10] = [
 const OUTPUT_BUDGET: usize = 16;
 
 /// `rmx attach`: attaches the terminal to `target` and stays attached, through
-/// any number of switches, until the user detaches or the session ends.
+/// any number of switches, until the user detaches or the sessions end.
+///
+/// The terminal of a popup or a session is a client's already: that client
+/// switches instead.
 pub fn run(target: Target) -> Result<()> {
-    if let Some(session) = std::env::var_os("RMX_SESSION") {
-        bail!(
-            "already inside session {}; press ctrl-b d to detach first",
-            session.display()
-        );
+    if popup::inside() {
+        return popup::request_switch(&target);
+    }
+    if let Ok(current) = std::env::var("RMX_SESSION") {
+        return switch(&current.parse()?, &target);
     }
     let mut attached = Attached::new(&target)?;
     let end = attached.run();
@@ -74,6 +78,15 @@ pub fn run(target: Target) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Has the client which leads `current` switch to `target`.
+fn switch(current: &Target, target: &Target) -> Result<()> {
+    let mut conn = daemon::connect()?.context("no sessions")?;
+    conn.send(&current.open()?)?;
+    conn.send(&client::Message::Switch(target.place()))?;
+    daemon::check(&mut conn)?;
+    daemon::check(&mut conn)
 }
 
 /// How being attached ends.
@@ -127,7 +140,7 @@ impl Attached {
             .ok()
             .and_then(|dir| dir.into_os_string().into_string().ok())
             .unwrap_or_default();
-        conn.send_raw(&client.open(target.as_core(), &dir));
+        conn.send_raw(&client.open(target.place(), &dir));
 
         Ok(Self {
             tty,
@@ -140,7 +153,9 @@ impl Attached {
     }
 
     fn run(&mut self) -> Result<End> {
+        // A daemon which hangs up after the session ended went with it.
         let end = self.pass();
+        let end = end.or_else(|e| self.client.exited().map(End::Exited).ok_or(e));
         self.tty.reset()?;
         end
     }
@@ -286,7 +301,7 @@ impl Attached {
             }
         }
         let send = match picked {
-            Some(target) if target != current => self.client.open(target.as_core(), ""),
+            Some(target) if target != current => self.client.open(target.place(), ""),
             _ => self.client.resume(self.tty.size()?),
         };
         self.conn.send_raw(&send);

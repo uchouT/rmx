@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::client::Place;
 use crate::cursor::str_size;
 use crate::{DecodeError, Packet, Reader, SessionAddr, Writer};
 
@@ -12,6 +13,7 @@ const ERROR: u8 = 0x84;
 const TEXT: u8 = 0x85;
 const OUTPUT: u8 = 0x90;
 const EXITED: u8 = 0x91;
+const GO: u8 = 0x92;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
@@ -23,10 +25,11 @@ pub enum Message<'a> {
     },
     /// The answer to a list.
     Sessions(Vec<SessionInfo<'a>>),
-    /// The answer to a rename, and the end of the answer to a history.
+    /// The answer to a rename or a switch, and the end of the answer to a
+    /// history.
     Ok,
-    /// The answer to an open, a rename or a history which did not work, or
-    /// to a packet the daemon could not make sense of.
+    /// The answer to an open, a rename, a history or a switch which did not
+    /// work, or to a packet the daemon could not make sense of.
     Error(Error),
     /// Part of the answer to a history.
     Text(&'a [u8]),
@@ -37,6 +40,9 @@ pub enum Message<'a> {
     Output(&'a [u8]),
     /// The session's process is gone, and the session with it.
     Exited(Exit),
+    /// Asks the client to open the session at the place: someone switched
+    /// it.
+    Go(Place<'a>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,8 @@ pub enum Error {
     Spawn { errno: i32 },
     #[error("the daemon does not know packet type {packet_type:#04x}")]
     Unsupported { packet_type: u8 },
+    #[error("no terminal is attached to the session")]
+    NoClient,
 }
 
 /// How a daemon answers a packet it could not decode.
@@ -88,6 +96,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Text(_) => TEXT,
             Self::Output(_) => OUTPUT,
             Self::Exited(_) => EXITED,
+            Self::Go(_) => GO,
         }
     }
 
@@ -99,6 +108,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Error(_) => Error::SIZE,
             Self::Text(bytes) | Self::Output(bytes) => bytes.len(),
             Self::Exited(_) => Exit::SIZE,
+            Self::Go(place) => place.size(),
         }
     }
 
@@ -117,6 +127,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Error(error) => error.write(w),
             Self::Text(bytes) | Self::Output(bytes) => w.bytes(bytes),
             Self::Exited(exit) => exit.write(w),
+            Self::Go(place) => place.write(w),
         }
     }
 
@@ -137,6 +148,7 @@ impl<'a> Packet<'a> for Message<'a> {
             TEXT => Self::Text(r.rest()),
             OUTPUT => Self::Output(r.rest()),
             EXITED => Self::Exited(Exit::read(r)?),
+            GO => Self::Go(Place::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
@@ -171,6 +183,7 @@ impl Error {
             Self::Invalid => (3, 0),
             Self::Spawn { errno } => (4, errno),
             Self::Unsupported { packet_type } => (5, packet_type.into()),
+            Self::NoClient => (6, 0),
         };
         w.u8(code);
         w.i32(detail);
@@ -187,6 +200,7 @@ impl Error {
             5 => Self::Unsupported {
                 packet_type: detail as u8,
             },
+            6 => Self::NoClient,
             _ => return Err(DecodeError::Malformed("unknown error code")),
         })
     }

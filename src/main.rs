@@ -23,13 +23,14 @@ usage: rmx <command>
                                  group is created if it does not exist
   a, attach <group> -s <id>      attach to that session of the group
   a, attach <group> -n           attach to a new session of the group
-  ls, list                       list sessions as <group>:<id> and name
+                                 (in a session, its terminal switches there)
+  ls, list                       list sessions as <group>:<id> and name; a *
+                                 marks $RMX_SESSION
   kill <group>:<id>              end a session
   rename <group>:<id> <name>     set a session's display name
   history [<group>:<id>]         print a session's scrollback and screen, or
           [--vt] [--screen | --scrollback <lines>]
                                  those of $RMX_SESSION; --vt keeps the styles
-  switch <group>[:<id>|:+]       in a popup: have the client switch sessions
 
 while attached, press ctrl-b and then:
 
@@ -63,8 +64,7 @@ fn run() -> Result<()> {
         ["ls" | "list"] => list(),
         ["kill", target] => {
             let target: Target = target.parse()?;
-            let open = client::Message::Open(client::Target::Session(target.addr()?));
-            send(&[open, client::Message::Kill])
+            send(&[target.open()?, client::Message::Kill])
         }
         ["rename", target, name] => {
             let target: Target = target.parse()?;
@@ -72,7 +72,6 @@ fn run() -> Result<()> {
             send(&[client::Message::Rename { addr, name }])
         }
         ["history", ref args @ ..] => history(args),
-        ["switch", target] => popup::request_switch(&target.parse()?),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
         _ => bail!("{USAGE}"),
@@ -86,9 +85,16 @@ fn list() -> Result<()> {
     conn.send(&client::Message::List)?;
     match daemon::reply(&mut conn)? {
         server::Message::Sessions(sessions) => {
+            // A third field marks the session this runs in.
+            let here = std::env::var("RMX_SESSION").ok();
             for session in sessions {
                 let (addr, name) = (session.addr, session.name);
-                println!("{}:{}\t{name}", addr.group, addr.id);
+                let addr = format!("{}:{}", addr.group, addr.id);
+                if here.as_ref() == Some(&addr) {
+                    println!("{addr}\t{name}\t*");
+                } else {
+                    println!("{addr}\t{name}");
+                }
             }
             Ok(())
         }
@@ -119,18 +125,14 @@ fn history(args: &[&str]) -> Result<()> {
             .parse()?,
     };
 
-    let open = client::Message::Open(client::Target::Session(target.addr()?));
+    let open = target.open()?;
     let history = client::Message::History { format, scrollback };
     let Some(mut conn) = daemon::connect()? else {
         bail!("no sessions")
     };
     conn.send(&open)?;
     conn.send(&history)?;
-    match daemon::reply(&mut conn)? {
-        server::Message::Opened { .. } => {}
-        server::Message::Error(error) => return Err(error.into()),
-        reply => bail!("unexpected reply {reply:?}"),
-    }
+    daemon::check(&mut conn)?;
     loop {
         match daemon::reply(&mut conn)? {
             server::Message::Text(text) => {
@@ -165,9 +167,5 @@ fn send(packets: &[client::Message<'_>]) -> Result<()> {
     for packet in packets {
         conn.send(packet)?;
     }
-    match daemon::reply(&mut conn)? {
-        server::Message::Ok | server::Message::Opened { .. } => Ok(()),
-        server::Message::Error(error) => Err(error.into()),
-        reply => bail!("unexpected reply {reply:?}"),
-    }
+    daemon::check(&mut conn)
 }

@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Groups: `rmx attach <group>` attaches to the group's last used session, and
   starts the group if it does not exist
 - `rmx attach <group> -s <id>`, `-n` — attach to a given session, or a new one
-- `rmx ls`, `rmx kill`, `rmx rename`
+- `rmx ls`, `rmx kill`, `rmx rename`; inside a session or a popup, `rmx ls`
+  marks the session with `*`
 - `rmx history` prints a session's scrollback and screen as plain text, or
   with their styles with `--vt`; `--screen` and `--scrollback <lines>` limit
   how much
@@ -22,7 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and next session, `j`/`k` next and previous group, `s` popup, `ctrl-b` to
   send `ctrl-b`; recognized under the kitty keyboard protocol too
 - Popups: any command can borrow the terminal and switch the client with
-  `rmx switch`; `fzf` by default, `$RMX_POPUP` to change it
+  `rmx attach`; `fzf` by default, `$RMX_POPUP` to change it
+- `rmx-select`, a picker for `$RMX_POPUP` which starts on the current
+  session and previews the screen of each
+- `rmx attach` inside a session switches the terminal the user typed it in,
+  rather than nesting a client
+- When a session ends, its clients move on to the session of its group used
+  last; they are done only with the last session of the group
+- A switch to a session which is gone, or cannot be started, leaves the
+  client where it was
 - Several terminals can attach to one session: its size follows the one the
   user last typed, clicked or pasted in, and only that terminal answers the
   program's queries

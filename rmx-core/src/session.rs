@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rmx_proto::client::{self, Format, Size};
-use rmx_proto::server::{self, Exit};
+use rmx_proto::server::{self, Error, Exit};
 use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
 use crate::terminal;
@@ -100,6 +100,10 @@ pub enum Step {
     Joined,
     /// The packet asks for the session to end.
     Kill,
+    /// The packet is dealt with, and `send` is for connection `conn`, which
+    /// may be the one which sent it: packets encoded, to go out before those
+    /// of the outcome.
+    Tell { conn: ConnId, send: Vec<u8> },
     /// The packet is the control thread's to answer: pass it on as it is, to
     /// [`Control::answer`](crate::Control::answer), then on to the next one.
     /// The answer goes to the connection unchanged.
@@ -230,6 +234,26 @@ impl<V: Vt> Session<V> {
                 }
                 push(&mut send, &server::Message::Ok);
                 let (resize, then) = (None, Step::Next);
+                Outcome { send, resize, then }
+            }
+            client::Message::Switch(place) => {
+                let mut send = Vec::new();
+                let then = match self.leader {
+                    Some(leader) => {
+                        let mut go = Vec::new();
+                        push(&mut go, &server::Message::Go(place));
+                        push(&mut send, &server::Message::Ok);
+                        Step::Tell {
+                            conn: leader,
+                            send: go,
+                        }
+                    }
+                    None => {
+                        push(&mut send, &server::Message::Error(Error::NoClient));
+                        Step::Next
+                    }
+                };
+                let resize = None;
                 Outcome { send, resize, then }
             }
         }

@@ -143,10 +143,11 @@ impl Daemon {
                         let _ = handle.post(Command::Answer { conn, packet });
                     }
                 }
-                Event::Exited { group, id } => {
+                Event::Exited { group, id, conns } => {
                     self.state.exited(SessionAddr { group: &group, id });
                     self.sessions.remove(&(group, id));
                     ended = true;
+                    conns.into_iter().for_each(|conn| self.adopt(conn, None));
                 }
             }
         }

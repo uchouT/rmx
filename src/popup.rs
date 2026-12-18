@@ -4,7 +4,7 @@
 //!
 //! A popup is any shell command. It asks the client to switch by writing
 //! `switch <target>` and a newline to the file descriptor named by
-//! `RMX_RESULT_FD`, which is all `rmx switch` does.
+//! `RMX_RESULT_FD`, which is all `rmx attach` does in a popup.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -56,11 +56,14 @@ pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {
     Ok(last_request(&written))
 }
 
-/// `rmx switch`: asks the client which runs this popup to switch.
+/// Whether this runs in a popup.
+pub fn inside() -> bool {
+    std::env::var_os(RESULT_FD).is_some()
+}
+
+/// Asks the client which runs this popup to switch to `target`.
 pub fn request_switch(target: &Target) -> Result<()> {
-    let fd = std::env::var(RESULT_FD)
-        .ok()
-        .context("`rmx switch` is for popups; use `rmx attach`")?;
+    let fd = std::env::var(RESULT_FD)?;
     let mut request = File::options().write(true).open(format!("/dev/fd/{fd}"))?;
     // One write, so that requests of several writers do not interleave.
     Ok(request.write_all(format!("switch {target}\n").as_bytes())?)

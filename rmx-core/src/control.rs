@@ -93,7 +93,9 @@ impl Control {
                 Err(error) => server::Message::Error(error),
             },
             // For a current session, and there is none.
-            client::Message::History { .. } => server::Message::Error(Error::NoSession),
+            client::Message::History { .. } | client::Message::Switch(_) => {
+                server::Message::Error(Error::NoSession)
+            }
             client::Message::Resume(_)
             | client::Message::Pause
             | client::Message::Input(_)
@@ -169,6 +171,10 @@ impl Control {
                 None => (self.add(group), Some(spawn)),
             },
             Target::New(group, spawn) => (self.add(group), Some(spawn)),
+            Target::Last(group) => {
+                let id = self.last_used(group).ok_or(Error::NoGroup)?;
+                (SessionAddr { group, id }, None)
+            }
         };
         let entry = self.entry(addr)?;
         let start = spawn.map(|spawn| Start {

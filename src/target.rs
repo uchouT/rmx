@@ -4,8 +4,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
-use rmx_core::client;
 use rmx_proto::SessionAddr;
+use rmx_proto::client::{self, Place};
 
 /// A session of a group. Written `group`, `group:<id>` or `group:+`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,13 +31,13 @@ impl Target {
         }
     }
 
-    /// The session to open.
-    pub fn as_core(&self) -> client::Target<'_> {
+    /// Where the session is to be found.
+    pub fn place(&self) -> Place<'_> {
         let group = &self.group;
         match self.session {
-            Session::LastUsed => client::Target::Group(group),
-            Session::Id(id) => client::Target::Session(SessionAddr { group, id }),
-            Session::New => client::Target::New(group),
+            Session::LastUsed => Place::Group(group),
+            Session::Id(id) => Place::Session(SessionAddr { group, id }),
+            Session::New => Place::New(group),
         }
     }
 
@@ -50,6 +50,11 @@ impl Target {
             }),
             _ => bail!("which session? name it as {}:<id>", self.group),
         }
+    }
+
+    /// Opens the one existing session this names.
+    pub fn open(&self) -> Result<client::Message<'_>> {
+        Ok(client::Message::Open(client::Target::Session(self.addr()?)))
     }
 }
 
