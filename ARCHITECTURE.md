@@ -17,7 +17,7 @@
 src/          rmx（唯一的二进制）：CLI、attach 循环、popup 宿主、`rmx daemon`
 rmx-proto/    包与编解码，见 PROTOCOL.md。no_std，无 IO
 rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；Conn；定义 Vt trait
-rmx-vt/       libghostty-vt 的薄封装，实现 Vt trait：feed、resize、快照
+rmx-vt/       libghostty-vt 的薄封装，实现 Vt trait：feed、resize、快照、history
 rmx-daemon/   控制线程、session 线程、PTY；由 `rmx daemon` 进入。平台差异全在 `src/sys/`
 xtask/        cargo xtask：ci、doctor
 ```
@@ -38,7 +38,9 @@ xtask/        cargo xtask：ci、doctor
 ```rust
 impl Control {
     fn process<'a>(&'a mut self, packet: &'a [u8]) -> Outcome<'a>;
+    fn answer(&mut self, packet: &[u8]) -> Vec<u8>;                // session 转来的问题
     fn clients(&mut self, addr: SessionAddr, count: u16);
+    fn used(&mut self, addr: SessionAddr);                         // 有连接成了 client
     fn exited(&mut self, addr: SessionAddr);
 }   // Step::{Next, Open { addr, name, start: Option<Start> }, Close}
 
@@ -51,7 +53,7 @@ impl<V: Vt> Session<V> {
     fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome;  // 积压过多则 lagging，清空则补快照
     fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);      // 发往 PTY 的输入
     fn exited(&self, exit: Exit) -> Vec<u8>;
-}   // Outcome 另有 resize；Step::{Next, Input, Kill, Ask, Wait, Leave, Close}
+}   // Outcome 另有 resize；Step::{Next, Input, Joined, Kill, Ask, Wait, Leave, Close}
 
 impl Client {
     fn process<'a>(&mut self, packet: &'a [u8]) -> Outcome<'a>;
@@ -77,10 +79,13 @@ IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交�
 | `Open` | 在注册表里找到或启动 session，把连接交给它；失败则回 `Error` | 让连接离开本 session，连同未消费的 `Open` 还给控制线程 |
 | `List`、`Rename` | 直接回答 | 把包的字节转给控制线程，暂停读这条连接；收到回答的字节后写回连接，继续读。连接不动 |
 | `Resume` `Pause` `Input` `Resize` `Kill` | 丢弃 | 就地处理 |
+| `History` | 回 `Error(NoSession)` | 就地回答：`Vt::history` 一次取出，切成 `Text`，最后 `Ok`。连接不因此成为 client |
 
 session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面的包。session 结束时，它给名下的连接发 `Exited`，再把它们还给控制线程。
 
-线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Clients, Returned, Ask, Exited}`。热路径（`Input`、`Output`）不产生任何一条。
+线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Clients, Used, Returned, Ask, Exited}`。热路径（`Input`、`Output`）不产生任何一条。控制线程回答转来的问题用 `Control::answer`，它只认 `List`、`Rename`。
+
+控制线程从不等 session：它需要的 session 状态由 session 在变化时推来，存一份镜像：client 数，以及哪个 session 最近被使用。"使用"指一条连接成为 client（`Step::Joined`），而不是 `Open`：只为查看或结束一个 session 而打开它，不改变 `rmx attach <group>` 会去哪里。镜像与问题走同一条有序通道，session 在发出任何 `Event` 之前先推最新的 client 数，所以控制线程回答 `List` 时，镜像已经包含了提问的连接。
 
 **慢 client**：积压超过 4 MiB 的 client 进入 lagging，不再收到输出；积压清空后补一份快照。与 Pause 之后再 Resume 是同一个机制，所以缓冲有界，而慢的 client 既不拖慢 PTY，也不会被断开。
 
@@ -93,9 +98,9 @@ session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面�
 | session 线程 ×N | mio 循环 | 启动时 openpty + spawn；之后 master、子进程的退出通知（Linux 上是 pidfd，macOS 上是 kqueue；均为 `SourceFd`）、client 连接、`Waker` |
 | 控制线程 | mio 循环 | `rmx.sock`、不属于任何 session 的连接、`Waker`、SIGTERM/SIGINT（`signal-hook-mio`） |
 | client | 单线程 mio 循环 | stdin、socket、信号（`signal-hook-mio`）；stdout 阻塞写；只在 popup 期间阻塞 |
-| CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`） |
+| CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`；`history` 是 `Open` 加 `History`，读到 `Ok` 为止） |
 
-线程间通信：`std::sync::mpsc` 发送，`mio::Waker` 唤醒；`UnixStream` 随消息 move。
+线程间通信：每个线程有一个 `Mailbox`，即 `std::sync::mpsc` 通道加上它 `Poll` 的 `mio::Waker`，`post` 先发送再唤醒；`UnixStream` 随消息 move。
 
 mio 循环的规则：
 

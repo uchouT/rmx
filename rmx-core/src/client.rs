@@ -183,7 +183,7 @@ impl Client {
             server::Message::Output(bytes) => Step::Show(bytes),
             server::Message::Exited(exit) => Step::Exited(exit),
             server::Message::Sessions(sessions) => return self.listed(&sessions),
-            server::Message::Ok => Step::Invalid,
+            server::Message::Ok | server::Message::Text(_) => Step::Invalid,
         };
         Outcome::step(then)
     }

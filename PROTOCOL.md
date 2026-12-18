@@ -31,6 +31,10 @@ a say in the size of the PTY:
   `Input` leads.
 - When the leader leaves, the client which has been there longest leads.
 
+A session is **used** when a connection becomes a client of it. Opening a
+session does not use it: a connection may open one only to look at it or to
+end it.
+
 ## Packets
 
 Integers are little-endian. There is no padding.
@@ -63,6 +67,7 @@ From the client:
 | 0x12 | [`Input`](#input) | `bytes` | |
 | 0x13 | [`Resize`](#resize) | `size` | |
 | 0x14 | [`Kill`](#kill) | | |
+| 0x15 | [`History`](#history) | `u8` format, `u32` scrollback | `Text`, then `Ok`; or `Error` |
 
 From the daemon:
 
@@ -72,6 +77,7 @@ From the daemon:
 | 0x82 | [`Sessions`](#sessions) | `u32` count, then that many entries |
 | 0x83 | [`Ok`](#ok) | |
 | 0x84 | [`Error`](#error) | `u8` code, `u32` detail |
+| 0x85 | [`Text`](#text) | `bytes` |
 | 0x90 | [`Output`](#output) | `bytes` |
 | 0x91 | [`Exited`](#exited) | `u8` kind, `i32` value |
 
@@ -79,15 +85,17 @@ From the daemon:
 
 1. **No waiting.** The client may send packets back to back, without reading
    in between. `Open` followed by `Resume`, or by `Kill`, is one write.
-2. **Answers come in order.** `Open`, `List` and `Rename` are each answered by
-   exactly one packet, in the order they were sent. No other packet is
+2. **Answers come in order.** `Open`, `List`, `Rename` and `History` are
+   answered in the order they were sent: `History` by any number of `Text`
+   and then `Ok`, the others by exactly one packet. No other packet is
    answered.
 3. **`Open` leaves first.** The connection leaves its current session before
    the daemon looks for the next one. If the `Open` fails, the connection has
    no current session.
-4. **Nowhere to go, nothing happens.** `Resume`, `Pause`, `Input`, `Resize`
-   and `Kill` are dropped when the connection has no current session. So is
-   whatever a client sent behind an `Open` which failed.
+4. **Nowhere to go, nothing happens.** When the connection has no current
+   session, `Resume`, `Pause`, `Input`, `Resize` and `Kill` are dropped, and
+   `History` is answered by `Error` `NoSession`. So is whatever a client sent
+   behind an `Open` which failed.
 5. **Old output is told apart by position.** Between sending `Open` and
    reading its answer, a client may still receive `Output` and `Exited` from
    the session it is leaving, and should drop them. Nothing from the new
@@ -179,6 +187,30 @@ Ends the session as closing its terminal window would: the daemon closes the
 PTY, which hangs up the processes on it. Every connection of the session then
 receives `Exited`.
 
+### History
+
+Asks for what the current session shows: its scrollback, then its screen, as
+text.
+
+| Field | Type | |
+|---|---|---|
+| format | `u8` | 0 for plain text; 1 for the text with its styles, as escape sequences |
+| scrollback | `u32` | How many lines of scrollback at most go before the screen; 0 for the screen alone |
+
+The screen is the one in use, which is the alternate screen while a program
+such as an editor has it. A line which was wrapped only because the terminal
+is too narrow comes as one line, and blank lines at the bottom of the screen
+are left out. The styles are those of the text alone: nothing sets up the
+terminal, such as its modes, cursor or title.
+
+The text is taken at once, when the daemon gets to the packet: it is one
+picture of the session, however many `Text` packets it is split over.
+`History` does not make the connection a client, and does not use the
+session.
+
+Answered by `Text` packets, then `Ok`; or by `Error` `NoSession` when there is
+no current session.
+
 ## From the daemon
 
 ### Opened
@@ -201,18 +233,19 @@ Entries are ordered by group name, then id.
 
 ### Ok
 
-The answer to a `Rename` which worked.
+The answer to a `Rename` which worked, and the end of the answer to a
+`History`.
 
 ### Error
 
-The answer to an `Open` or a `Rename` which did not work, or the last packet
-before the daemon closes a connection.
+The answer to an `Open`, a `Rename` or a `History` which did not work, or the
+last packet before the daemon closes a connection.
 
 | Code | Name | Meaning | Detail |
 |---|---|---|---|
 | 0 | Version | The daemon speaks another protocol version | 0 |
 | 1 | NoGroup | No such group | 0 |
-| 2 | NoSession | No such session | 0 |
+| 2 | NoSession | No such session, or no current session | 0 |
 | 3 | Invalid | The packet is malformed | 0 |
 | 4 | Spawn | The session's process could not be started | The errno |
 | 5 | Unsupported | The packet's type is unknown | The type |
@@ -225,6 +258,10 @@ Bytes for the client to write to its terminal unchanged. Sent only while
 output flows. A client cannot, and need not, tell the bytes which recreate
 the screen from those the session produced since. A screen larger than one
 packet is split over several.
+
+### Text
+
+Part of the answer to a `History`. The parts, in order, make up the text.
 
 ### Exited
 
@@ -307,6 +344,17 @@ Ending a session, on a connection of its own:
 ```
 > Open(Session work:1)  Kill
 < Opened(work:1, "build")
+  (the client closes the connection)
+```
+
+Printing what a session shows, on a connection of its own:
+
+```
+> Open(Session work:1)  History(plain, 2000)
+< Opened(work:1, "build")
+< Text("$ make\n...")
+< Text("...")
+< Ok
   (the client closes the connection)
 ```
 

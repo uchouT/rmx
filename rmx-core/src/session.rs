@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use rmx_proto::SessionAddr;
-use rmx_proto::client::{self, Size};
+use rmx_proto::client::{self, Format, Size};
 use rmx_proto::server::{self, Exit};
+use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
 use crate::{push, push_output};
 
@@ -22,6 +22,9 @@ pub trait Vt {
     fn resize(&mut self, size: Size);
     /// Bytes which recreate the terminal on a freshly reset one.
     fn snapshot(&mut self) -> Vec<u8>;
+    /// The screen in use, below at most `scrollback` lines of scrollback, as
+    /// text in `format`.
+    fn history(&self, format: Format, scrollback: u32) -> Vec<u8>;
 }
 
 /// A connection a session was handed. Ids grow in the order connections
@@ -91,10 +94,14 @@ pub enum Step {
     /// The packet is dealt with, and [`input`](Session::input) has more for
     /// the PTY.
     Input,
+    /// The packet is dealt with, and made the connection a client: the
+    /// session counts as used from now.
+    Joined,
     /// The packet asks for the session to end.
     Kill,
-    /// The packet is the control thread's to answer: pass it on as it is,
-    /// then on to the next one. The answer goes to the connection unchanged.
+    /// The packet is the control thread's to answer: pass it on as it is, to
+    /// [`Control::answer`](crate::Control::answer), then on to the next one.
+    /// The answer goes to the connection unchanged.
     Ask,
     /// Not now: leave the packet where it is, until the answer to the last
     /// one is [`answered`](Session::answered).
@@ -167,11 +174,16 @@ impl<V: Vt> Session<V> {
                 Outcome::step(Step::Ask)
             }
             client::Message::Resume(size) => {
+                let joined = peer.client.is_none();
                 let flow = Flow::Live;
                 peer.client = Some(Client { size, flow });
                 // The first client leads.
                 self.leader.get_or_insert(id);
-                self.restore()
+                let mut outcome = self.restore();
+                if joined {
+                    outcome.then = Step::Joined;
+                }
+                outcome
             }
             client::Message::Pause => {
                 if let Some(client) = self.client(id) {
@@ -206,6 +218,16 @@ impl<V: Vt> Session<V> {
                 Outcome { send, resize, then }
             }
             client::Message::Kill => Outcome::step(Step::Kill),
+            client::Message::History { format, scrollback } => {
+                let text = self.vt.history(format, scrollback);
+                let mut send = Vec::new();
+                for chunk in text.chunks(MAX_PAYLOAD) {
+                    push(&mut send, &server::Message::Text(chunk));
+                }
+                push(&mut send, &server::Message::Ok);
+                let (resize, then) = (None, Step::Next);
+                Outcome { send, resize, then }
+            }
         }
     }
 

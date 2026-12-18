@@ -9,6 +9,7 @@ const OPENED: u8 = 0x81;
 const SESSIONS: u8 = 0x82;
 const OK: u8 = 0x83;
 const ERROR: u8 = 0x84;
+const TEXT: u8 = 0x85;
 const OUTPUT: u8 = 0x90;
 const EXITED: u8 = 0x91;
 
@@ -22,11 +23,13 @@ pub enum Message<'a> {
     },
     /// The answer to a list.
     Sessions(Vec<SessionInfo<'a>>),
-    /// The answer to a rename.
+    /// The answer to a rename, and the end of the answer to a history.
     Ok,
-    /// The answer to an open or a rename which did not work, or to a packet
-    /// the daemon could not make sense of.
+    /// The answer to an open, a rename or a history which did not work, or
+    /// to a packet the daemon could not make sense of.
     Error(Error),
+    /// Part of the answer to a history.
+    Text(&'a [u8]),
 
     // The rest comes from the current session.
     /// Bytes for the client's terminal: the screen after a resume, then the
@@ -84,6 +87,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Sessions(_) => SESSIONS,
             Self::Ok => OK,
             Self::Error(_) => ERROR,
+            Self::Text(_) => TEXT,
             Self::Output(_) => OUTPUT,
             Self::Exited(_) => EXITED,
         }
@@ -95,7 +99,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Sessions(sessions) => 4 + sessions.iter().map(SessionInfo::size).sum::<usize>(),
             Self::Ok => 0,
             Self::Error(_) => Error::SIZE,
-            Self::Output(bytes) => bytes.len(),
+            Self::Text(bytes) | Self::Output(bytes) => bytes.len(),
             Self::Exited(_) => Exit::SIZE,
         }
     }
@@ -113,7 +117,7 @@ impl<'a> Packet<'a> for Message<'a> {
             }
             Self::Ok => {}
             Self::Error(error) => error.write(w),
-            Self::Output(bytes) => w.bytes(bytes),
+            Self::Text(bytes) | Self::Output(bytes) => w.bytes(bytes),
             Self::Exited(exit) => exit.write(w),
         }
     }
@@ -132,6 +136,7 @@ impl<'a> Packet<'a> for Message<'a> {
             ),
             OK => Self::Ok,
             ERROR => Self::Error(Error::read(r)?),
+            TEXT => Self::Text(r.rest()),
             OUTPUT => Self::Output(r.rest()),
             EXITED => Self::Exited(Exit::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),

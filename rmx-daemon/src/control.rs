@@ -5,12 +5,11 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use mio::net::UnixListener;
-use mio::{Events, Interest, Poll, Registry, Token, Waker};
+use mio::{Events, Interest, Poll, Registry, Token};
 use rmx_core::Conn;
 use rmx_core::control::{Dir, Outcome, Start, Step};
 use rmx_proto::SessionAddr;
@@ -18,7 +17,7 @@ use rmx_proto::server;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook_mio::v1_0::Signals;
 
-use crate::session::{self, ClientConn, Command, Control, Event, Handle};
+use crate::session::{self, ClientConn, Command, Control, Event, Handle, Mailbox};
 
 const LISTENER: Token = Token(0);
 const WAKE: Token = Token(1);
@@ -35,19 +34,18 @@ type Sessions = HashMap<(String, u32), Handle>;
 /// Runs until the last session has ended.
 pub(crate) fn run(mut listener: UnixListener) -> io::Result<()> {
     let poll = Poll::new()?;
-    let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
+    let (control, session_events) = Mailbox::new(poll.registry(), WAKE)?;
     let mut signals = Signals::new([SIGTERM, SIGINT])?;
     poll.registry()
         .register(&mut listener, LISTENER, Interest::READABLE)?;
     poll.registry()
         .register(&mut signals, SIGNALS, Interest::READABLE)?;
 
-    let (events, session_events) = mpsc::channel();
     let mut daemon = Daemon {
         poll,
         listener,
         session_events,
-        control: Control { events, waker },
+        control,
         state: rmx_core::Control::default(),
         sessions: Sessions::new(),
         conns: HashMap::new(),
@@ -136,17 +134,16 @@ impl Daemon {
                     self.state.clients(SessionAddr { group: &group, id }, count);
                 }
                 Event::Returned { conn, dir } => self.adopt(conn, dir),
+                Event::Used { group, id } => self.state.used(SessionAddr { group: &group, id }),
                 Event::Ask {
                     group,
                     id,
                     conn,
                     packet,
                 } => {
-                    // Only questions come this way.
-                    let Outcome { send, .. } = self.state.process(&packet);
+                    let packet = self.state.answer(&packet);
                     if let Some(handle) = self.sessions.get(&(group, id)) {
-                        let packet = send;
-                        let _ = handle.send(Command::Answer { conn, packet });
+                        let _ = handle.post(Command::Answer { conn, packet });
                     }
                 }
                 Event::Exited { group, id } => {
@@ -277,7 +274,7 @@ fn hand_over(
     let _ = registry.deregister(conn.stream_mut());
     let command = Command::Open { conn, name };
     let handed = match session {
-        Some(handle) => handle.send(command),
+        Some(handle) => handle.post(command),
         None => Err(command),
     };
     let Err(Command::Open { mut conn, .. }) = handed else {

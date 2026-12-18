@@ -11,6 +11,7 @@ const PAUSE: u8 = 0x11;
 const INPUT: u8 = 0x12;
 const RESIZE: u8 = 0x13;
 const KILL: u8 = 0x14;
+const HISTORY: u8 = 0x15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message<'a> {
@@ -33,6 +34,21 @@ pub enum Message<'a> {
     Resize(Size),
     /// Ends the session.
     Kill,
+    /// Asks for the screen, with at most `scrollback` lines of scrollback
+    /// above it, as text.
+    History {
+        format: Format,
+        scrollback: u32,
+    },
+}
+
+/// How the text of a history comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Text alone.
+    Plain,
+    /// Text with its styles, as escape sequences.
+    Vt,
 }
 
 /// How to find the session to open.
@@ -78,6 +94,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Input(_) => INPUT,
             Self::Resize(_) => RESIZE,
             Self::Kill => KILL,
+            Self::History { .. } => HISTORY,
         }
     }
 
@@ -87,6 +104,7 @@ impl<'a> Packet<'a> for Message<'a> {
             Self::Rename { addr, name } => addr.size() + str_size(name),
             Self::Resume(_) | Self::Resize(_) => Size::SIZE,
             Self::Input(bytes) => bytes.len(),
+            Self::History { .. } => 1 + 4,
             Self::List | Self::Pause | Self::Kill => 0,
         }
     }
@@ -100,6 +118,10 @@ impl<'a> Packet<'a> for Message<'a> {
             }
             Self::Resume(size) | Self::Resize(size) => size.write(w),
             Self::Input(bytes) => w.bytes(bytes),
+            Self::History { format, scrollback } => {
+                format.write(w);
+                w.u32(scrollback);
+            }
             Self::List | Self::Pause | Self::Kill => {}
         }
     }
@@ -117,6 +139,10 @@ impl<'a> Packet<'a> for Message<'a> {
             INPUT => Self::Input(r.rest()),
             RESIZE => Self::Resize(Size::read(r)?),
             KILL => Self::Kill,
+            HISTORY => Self::History {
+                format: Format::read(r)?,
+                scrollback: r.u32()?,
+            },
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
@@ -155,6 +181,23 @@ impl<'a> Target<'a> {
             1 => Ok(Self::Group(r.str()?, Spawn::read(r)?)),
             2 => Ok(Self::New(r.str()?, Spawn::read(r)?)),
             _ => Err(DecodeError::Malformed("unknown target")),
+        }
+    }
+}
+
+impl Format {
+    fn write(self, w: &mut Writer<'_>) {
+        w.u8(match self {
+            Self::Plain => 0,
+            Self::Vt => 1,
+        });
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
+            0 => Ok(Self::Plain),
+            1 => Ok(Self::Vt),
+            _ => Err(DecodeError::Malformed("unknown format")),
         }
     }
 }

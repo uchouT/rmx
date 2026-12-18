@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use mio::net::UnixStream;
 use mio::unix::SourceFd;
-use mio::{Events, Interest, Poll, Token, Waker};
+use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rmx_core::session::{Outcome, Step};
 use rmx_core::{Conn, ConnId};
 use rmx_proto::SessionAddr;
@@ -74,40 +74,52 @@ pub(crate) enum Event {
         conn: ConnId,
         packet: Vec<u8>,
     },
+    /// A connection became a client of the session.
+    Used {
+        group: String,
+        id: u32,
+    },
     Exited {
         group: String,
         id: u32,
     },
 }
 
-/// The control thread's end of the two channels.
-#[derive(Clone)]
-pub(crate) struct Control {
-    pub events: Sender<Event>,
-    pub waker: Arc<Waker>,
+/// How a session reaches the control thread.
+pub(crate) type Control = Mailbox<Event>;
+/// How the control thread reaches a session.
+pub(crate) type Handle = Mailbox<Command>;
+
+/// The way into a thread: a channel, and a waker for the poll the thread
+/// waits on, so that it looks into the channel.
+pub(crate) struct Mailbox<T> {
+    sender: Sender<T>,
+    waker: Arc<Waker>,
 }
 
-impl Control {
-    fn take_back(&self, conn: ClientConn, dir: Option<PathBuf>) {
-        let _ = self.events.send(Event::Returned { conn, dir });
+impl<T> Mailbox<T> {
+    /// A mailbox for the thread which polls `registry`, and that thread's
+    /// end of it. The thread is woken with `token`.
+    pub fn new(registry: &Registry, token: Token) -> io::Result<(Self, Receiver<T>)> {
+        let waker = Arc::new(Waker::new(registry, token)?);
+        let (sender, receiver) = mpsc::channel();
+        Ok((Self { sender, waker }, receiver))
+    }
+
+    /// Gives the message back if the thread has ended.
+    pub fn post(&self, message: T) -> Result<(), T> {
+        self.sender.send(message).map_err(|e| e.0)?;
+        // If waking fails, the thread has no poll left to wake, and the
+        // message is dropped with the channel.
         let _ = self.waker.wake();
+        Ok(())
     }
 }
 
-/// How the control thread reaches a session.
-pub(crate) struct Handle {
-    commands: Sender<Command>,
-    waker: Waker,
-}
-
-impl Handle {
-    /// Gives the command back if the session has ended.
-    pub fn send(&self, command: Command) -> Result<(), Command> {
-        self.commands.send(command).map_err(|e| e.0)?;
-        // The session takes the command once woken; if waking fails it has
-        // no poll left to wake, and the command is dropped with it.
-        let _ = self.waker.wake();
-        Ok(())
+impl<T> Clone for Mailbox<T> {
+    fn clone(&self) -> Self {
+        let (sender, waker) = (self.sender.clone(), self.waker.clone());
+        Self { sender, waker }
     }
 }
 
@@ -128,8 +140,7 @@ pub(crate) fn spawn(
         control,
     };
     let poll = Poll::new()?;
-    let waker = Waker::new(poll.registry(), WAKE)?;
-    let (commands, receiver) = mpsc::channel();
+    let (handle, receiver) = Mailbox::new(poll.registry(), WAKE)?;
 
     let (dir, env) = (dir.map(Path::to_owned), env.to_owned());
     thread::Builder::new()
@@ -151,7 +162,7 @@ pub(crate) fn spawn(
                 }
             }
         })?;
-    Ok(Handle { commands, waker })
+    Ok(handle)
 }
 
 /// Tells the control thread that the session is gone when its thread ends,
@@ -165,8 +176,7 @@ struct Ended {
 impl Drop for Ended {
     fn drop(&mut self) {
         let (group, id) = (std::mem::take(&mut self.group), self.id);
-        let _ = self.control.events.send(Event::Exited { group, id });
-        let _ = self.control.waker.wake();
+        let _ = self.control.post(Event::Exited { group, id });
     }
 }
 
@@ -176,7 +186,7 @@ fn refuse(commands: &Receiver<Command>, control: &Control, error: io::Error) {
     if let Ok(Command::Open { mut conn, .. }) = commands.recv() {
         let errno = error.raw_os_error().unwrap_or(0);
         let _ = conn.send(&server::Message::Error(server::Error::Spawn { errno }));
-        control.take_back(conn, None);
+        let _ = control.post(Event::Returned { conn, dir: None });
     }
 }
 
@@ -354,7 +364,8 @@ impl<'a> Session<'a> {
             }
             Read::Leaving => {
                 let _ = self.poll.registry().deregister(conn.stream_mut());
-                self.control.take_back(conn, self.dir());
+                let dir = self.dir();
+                self.tell(Event::Returned { conn, dir });
             }
             Read::Gone => self.gone(id),
         }
@@ -380,6 +391,10 @@ impl<'a> Session<'a> {
                 match then {
                     Step::Next => {}
                     Step::Input => self.write_input(),
+                    Step::Joined => {
+                        let (group, id) = (self.addr.group.to_owned(), self.addr.id);
+                        self.tell(Event::Used { group, id });
+                    }
                     Step::Kill => self.killed = true,
                     Step::Ask => self.ask(id, packet),
                     Step::Wait => return Read::Stays,
@@ -428,16 +443,23 @@ impl<'a> Session<'a> {
     }
 
     /// Passes a packet on to the control thread, which answers it.
-    fn ask(&self, conn: ConnId, packet: &[u8]) {
+    fn ask(&mut self, conn: ConnId, packet: &[u8]) {
         let (group, id) = (self.addr.group.to_owned(), self.addr.id);
         let packet = packet.to_owned();
-        let _ = self.control.events.send(Event::Ask {
+        self.tell(Event::Ask {
             group,
             id,
             conn,
             packet,
         });
-        let _ = self.control.waker.wake();
+    }
+
+    /// Tells the control thread `event`, and before that the number of
+    /// clients if it changed: what the control thread makes of the event, a
+    /// list it answers for one, has to count them as they are now.
+    fn tell(&mut self, event: Event) {
+        self.report_clients();
+        let _ = self.control.post(event);
     }
 
     fn resize(&self, size: Option<Size>) {
@@ -453,11 +475,7 @@ impl<'a> Session<'a> {
         self.reported = clients;
         let count = clients.try_into().unwrap_or(u16::MAX);
         let (group, id) = (self.addr.group.to_owned(), self.addr.id);
-        let _ = self
-            .control
-            .events
-            .send(Event::Clients { group, id, count });
-        let _ = self.control.waker.wake();
+        let _ = self.control.post(Event::Clients { group, id, count });
     }
 
     /// Reads up to `budget` bytes of the process's output. The PTY is read
@@ -562,7 +580,8 @@ impl<'a> Session<'a> {
                 }
             }
             let _ = self.poll.registry().deregister(conn.stream_mut());
-            self.control.take_back(conn, self.dir());
+            let dir = self.dir();
+            self.tell(Event::Returned { conn, dir });
         }
     }
 }

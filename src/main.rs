@@ -7,9 +7,11 @@ mod prefix;
 mod target;
 mod tty;
 
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use rmx_proto::client::Format;
 use rmx_proto::{client, server};
 
 use self::target::{Session, Target};
@@ -24,6 +26,9 @@ usage: rmx <command>
   ls, list                       list sessions as <group>:<id>, name, clients
   kill <group>:<id>              end a session
   rename <group>:<id> <name>     set a session's display name
+  history [<group>:<id>]         print a session's scrollback and screen, or
+          [--vt] [--screen | --scrollback <lines>]
+                                 those of $RMX_SESSION; --vt keeps the styles
   switch <group>[:<id>|:+]       in a popup: have the client switch sessions
 
 while attached, press ctrl-b and then:
@@ -66,6 +71,7 @@ fn run() -> Result<()> {
             let addr = target.addr()?;
             send(&[client::Message::Rename { addr, name }])
         }
+        ["history", ref args @ ..] => history(args),
         ["switch", target] => popup::request_switch(&target.parse()?),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
@@ -87,6 +93,66 @@ fn list() -> Result<()> {
             Ok(())
         }
         reply => bail!("unexpected reply {reply:?}"),
+    }
+}
+
+/// Prints what a session shows, as text.
+fn history(args: &[&str]) -> Result<()> {
+    let (mut target, mut format, mut scrollback) = (None, Format::Plain, u32::MAX);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--vt" => format = Format::Vt,
+            "--screen" => scrollback = 0,
+            "--scrollback" => {
+                let lines = args.next().and_then(|lines| lines.parse().ok());
+                scrollback = lines.context("--scrollback takes a number of lines")?;
+            }
+            _ if target.is_none() && !arg.starts_with('-') => target = Some(arg.parse()?),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let target: Target = match target {
+        Some(target) => target,
+        None => std::env::var("RMX_SESSION")
+            .context("which session? name it as <group>:<id>")?
+            .parse()?,
+    };
+
+    let open = client::Message::Open(client::Target::Session(target.addr()?));
+    let history = client::Message::History { format, scrollback };
+    let Some(mut conn) = daemon::connect()? else {
+        bail!("no sessions")
+    };
+    conn.send(&open)?;
+    conn.send(&history)?;
+    match daemon::reply(&mut conn)? {
+        server::Message::Opened { .. } => {}
+        server::Message::Error(error) => return Err(error.into()),
+        reply => bail!("unexpected reply {reply:?}"),
+    }
+    loop {
+        match daemon::reply(&mut conn)? {
+            server::Message::Text(text) => {
+                if !print(text)? {
+                    return Ok(());
+                }
+            }
+            server::Message::Ok => return Ok(()),
+            server::Message::Error(error) => return Err(error.into()),
+            reply => bail!("unexpected reply {reply:?}"),
+        }
+    }
+}
+
+/// Writes to stdout. Returns `false` once nobody reads it any more, as when
+/// `head` has had enough.
+fn print(bytes: &[u8]) -> Result<bool> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
