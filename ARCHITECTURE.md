@@ -103,7 +103,7 @@ session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面�
 | session 线程 ×N | mio 循环 | 启动时 openpty + spawn；之后 master、子进程的退出通知（Linux 上是 pidfd，macOS 上是 kqueue；均为 `SourceFd`）、client 连接、`Waker` |
 | 控制线程 | mio 循环 | `rmx.sock`、不属于任何 session 的连接、`Waker`、SIGTERM/SIGINT（`signal-hook-mio`） |
 | client | 单线程 mio 循环 | stdin、socket、信号（`signal-hook-mio`）；stdout 阻塞写；只在 popup 期间阻塞 |
-| CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`；`history` 是 `Open` 加 `History`，读到 `Ok` 为止） |
+| CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`；`send` 是 `Open` 加 `Input`；`history` 是 `Open` 加 `History`，读到 `Ok` 为止） |
 
 线程间通信：每个线程有一个 `Mailbox`，即 `std::sync::mpsc` 通道加上它 `Poll` 的 `mio::Waker`，`post` 先发送再唤醒；`UnixStream` 随消息 move。
 

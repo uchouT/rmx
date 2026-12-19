@@ -21,7 +21,7 @@ use crate::tty::Tty;
 const RESULT_FD: &str = "RMX_RESULT_FD";
 
 /// Used unless `RMX_POPUP` names another command.
-const PICKER: &str = r#""$RMX" ls | fzf --reverse | cut -f1 | xargs -r "$RMX" switch"#;
+const PICKER: &str = r#""$RMX" ls | fzf --reverse | cut -f1 | xargs -r "$RMX" attach"#;
 
 /// Runs the popup on the terminal and returns the session it asked for.
 pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {

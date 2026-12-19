@@ -55,6 +55,7 @@ attach  connect(rmx.sock) → Open(target) Resume(size)（一次写出）
 询问    List / Rename：控制线程回答。连接在窗口线程手里时，窗口线程把包
         转给控制线程、把回答写回连接，连接不动
 kill    Open(target) Kill → 连接交给窗口线程 → Opened → 窗口结束 → Exited
+send    Open(target) Input… → 连接交给窗口线程 → Opened → 写进 PTY；不成为 client
 history Open(target) History → 连接交给窗口线程 → Opened → Text… → Ok
         窗口线程就地从 VT 取出；连接不成为 client，窗口也不算被使用
 popup   [Pause] → 借出 tty → popup 里的 rmx attach 写 "switch <target>\n"

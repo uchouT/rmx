@@ -7,12 +7,12 @@ mod prefix;
 mod target;
 mod tty;
 
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use rmx_proto::client::Format;
-use rmx_proto::{client, server};
+use rmx_proto::{MAX_PAYLOAD, client, server};
 
 use self::target::{Session, Target};
 
@@ -28,6 +28,8 @@ usage: rmx <command>
                                  marks $RMX_SESSION
   kill <group>:<id>              end a session
   rename <group>:<id> <name>     set a session's display name
+  send <group>:<id> [<text>]     write the text, or stdin, to a session as if
+                                 typed; nothing is added, not even a newline
   history [<group>:<id>]         print a session's scrollback and screen, or
           [--vt] [--screen | --scrollback <lines>]
                                  those of $RMX_SESSION; --vt keeps the styles
@@ -71,6 +73,12 @@ fn run() -> Result<()> {
             let addr = target.addr()?;
             send(&[client::Message::Rename { addr, name }])
         }
+        ["send", target] => {
+            let mut bytes = Vec::new();
+            io::stdin().read_to_end(&mut bytes)?;
+            input(&target.parse()?, &bytes)
+        }
+        ["send", target, text] => input(&target.parse()?, text.as_bytes()),
         ["history", ref args @ ..] => history(args),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
@@ -100,6 +108,13 @@ fn list() -> Result<()> {
         }
         reply => bail!("unexpected reply {reply:?}"),
     }
+}
+
+/// Writes bytes to a session's PTY, as the user's typing is.
+fn input(target: &Target, bytes: &[u8]) -> Result<()> {
+    let mut packets = vec![target.open()?];
+    packets.extend(bytes.chunks(MAX_PAYLOAD).map(client::Message::Input));
+    send(&packets)
 }
 
 /// Prints what a session shows, as text.

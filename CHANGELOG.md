@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `rmx history` prints a session's scrollback and screen as plain text, or
   with their styles with `--vt`; `--screen` and `--scrollback <lines>` limit
   how much
+- `rmx send` writes text, or its stdin, to a session as if typed
 - Prefix keys, after `ctrl-b`: `d` detach, `c` new session, `h`/`l` previous
   and next session, `j`/`k` next and previous group, `s` popup, `ctrl-b` to
   send `ctrl-b`; recognized under the kitty keyboard protocol too

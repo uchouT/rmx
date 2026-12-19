@@ -374,6 +374,14 @@ Ending a session, on a connection of its own:
   (the client closes the connection)
 ```
 
+Typing into a session, on a connection of its own:
+
+```
+> Open(Session work:1)  Input("make\r")
+< Opened(work:1, "build")
+  (the client closes the connection)
+```
+
 Printing what a session shows, on a connection of its own:
 
 ```
