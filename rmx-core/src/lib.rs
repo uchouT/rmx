@@ -1,10 +1,11 @@
 //! The protocol's three parties as state machines without I/O: the daemon's
-//! control thread, a session, and an attached client.
+//! control thread, a session, and a client with a terminal.
 //!
-//! Each takes the packets of its peer through one entry, `process`, and the
-//! events of its own side through the other methods. What a call comes to is
-//! its return value: the packets to send, already encoded, and the one thing
-//! the caller does next. The caller owns the sockets, the PTY and the
+//! Each takes the packets of its peer through `process`, and the events of
+//! its own side through the other methods; a session takes the requests of a
+//! control connection handed over to it through `request`. What a call comes
+//! to is its return value: the packets to send, already encoded, and the one
+//! thing the caller does next. The caller owns the sockets, the PTY and the
 //! terminal, and only carries that out.
 
 #![forbid(unsafe_code)]
@@ -15,7 +16,7 @@ pub mod control;
 pub mod session;
 pub mod terminal;
 
-use rmx_proto::{MAX_PAYLOAD, Packet, server};
+use rmx_proto::{MAX_PAYLOAD, Packet, daemon};
 
 pub use self::client::Client;
 pub use self::conn::Conn;
@@ -38,6 +39,6 @@ fn push<'a>(out: &mut Vec<u8>, packet: &impl Packet<'a>) {
 /// Appends `bytes` to `out` as `Output` packets.
 fn push_output(out: &mut Vec<u8>, bytes: &[u8]) {
     for chunk in bytes.chunks(MAX_PAYLOAD) {
-        push(out, &server::Message::Output(chunk));
+        push(out, &daemon::SessionMessage::Output(chunk));
     }
 }

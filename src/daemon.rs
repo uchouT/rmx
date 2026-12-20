@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmx_core::Conn;
-use rmx_proto::server;
+use rmx_proto::daemon;
 
 pub type DaemonConn = Conn<UnixStream>;
 
@@ -43,10 +43,10 @@ pub fn connect_or_start() -> Result<DaemonConn> {
     bail!("the daemon did not come up; see {}", log_path().display());
 }
 
-/// Sends what is queued and waits for the daemon's next packet.
-pub fn reply(conn: &mut DaemonConn) -> Result<server::Message<'_>> {
+/// Sends what is queued and waits for the daemon's next answer.
+pub fn reply(conn: &mut DaemonConn) -> Result<daemon::ControlMessage<'_>> {
     conn.flush()?;
-    while conn.peek::<server::Message>()?.is_none() {
+    while conn.peek::<daemon::ControlMessage>()?.is_none() {
         if conn.fill()? == 0 {
             bail!("the daemon closed the connection");
         }
@@ -58,8 +58,8 @@ pub fn reply(conn: &mut DaemonConn) -> Result<server::Message<'_>> {
 /// worked, and fails if it did not.
 pub fn check(conn: &mut DaemonConn) -> Result<()> {
     match reply(conn)? {
-        server::Message::Ok | server::Message::Opened { .. } => Ok(()),
-        server::Message::Error(error) => Err(error.into()),
+        daemon::ControlMessage::Ok => Ok(()),
+        daemon::ControlMessage::Error(error) => Err(error.into()),
         reply => bail!("unexpected reply {reply:?}"),
     }
 }

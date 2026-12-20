@@ -1,6 +1,6 @@
 //! The rmx daemon: a control thread which owns the registry and accepts
-//! connections, and one thread per session which owns that session's PTY,
-//! terminal state and attached clients.
+//! control connections, and one thread per session which owns that session's
+//! PTY, terminal state and session connections.
 //!
 //! Linked into the `rmx` binary and entered through `rmx daemon`, so a client
 //! always starts a daemon of its own version.

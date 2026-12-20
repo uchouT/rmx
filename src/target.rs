@@ -4,8 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
-use rmx_proto::SessionAddr;
-use rmx_proto::client::{self, Place};
+use rmx_proto::{Place, SessionAddr};
 
 /// A session of a group. Written `group`, `group:<id>` or `group:+`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +49,6 @@ impl Target {
             }),
             _ => bail!("which session? name it as {}:<id>", self.group),
         }
-    }
-
-    /// Opens the one existing session this names.
-    pub fn open(&self) -> Result<client::Message<'_>> {
-        Ok(client::Message::Open(client::Target::Session(self.addr()?)))
     }
 }
 

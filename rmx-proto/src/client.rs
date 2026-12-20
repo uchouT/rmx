@@ -1,48 +1,77 @@
 //! What a client sends.
 
 use crate::cursor::str_size;
-use crate::{DecodeError, Packet, Reader, SessionAddr, Writer};
+use crate::{DecodeError, Packet, Place, Reader, SessionAddr, Writer};
 
-const OPEN: u8 = 0x01;
-const LIST: u8 = 0x02;
-const RENAME: u8 = 0x03;
-const RESUME: u8 = 0x10;
-const PAUSE: u8 = 0x11;
-const INPUT: u8 = 0x12;
-const RESIZE: u8 = 0x13;
-const KILL: u8 = 0x14;
-const HISTORY: u8 = 0x15;
-const SWITCH: u8 = 0x16;
+const LIST: u8 = 0x01;
+const RENAME: u8 = 0x02;
+const KILL: u8 = 0x03;
+const SEND: u8 = 0x04;
+const HISTORY: u8 = 0x05;
+const SWITCH: u8 = 0x06;
+const ATTACH: u8 = 0x07;
 
+const INPUT: u8 = 0x10;
+const REPORT: u8 = 0x11;
+const RESIZE: u8 = 0x12;
+const PAUSE: u8 = 0x13;
+const RESUME: u8 = 0x14;
+
+/// A request, on a control connection. Each is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Message<'a> {
-    /// Makes a session the connection's current one, with output paused.
-    Open(Target<'a>),
+pub enum ControlMessage<'a> {
     List,
     /// Sets a session's display name; an empty one clears it.
     Rename {
         addr: SessionAddr<'a>,
         name: &'a str,
     },
-
-    // The rest is about the current session.
-    /// Starts the flow of output: the screen as it is, then what follows.
-    /// The size is that of the client's terminal.
-    Resume(Size),
-    /// Stops the flow of output; what is produced meanwhile is dropped.
-    Pause,
-    Input(&'a [u8]),
-    Resize(Size),
-    /// Ends the session.
-    Kill,
-    /// Asks for the screen, with at most `scrollback` lines of scrollback
-    /// above it, as text.
+    /// Ends a session.
+    Kill(SessionAddr<'a>),
+    /// Writes bytes to a session's PTY, as typed.
+    Send {
+        addr: SessionAddr<'a>,
+        bytes: &'a [u8],
+    },
+    /// Asks for a session's screen, with at most `scrollback` lines of
+    /// scrollback above it, as text.
     History {
+        addr: SessionAddr<'a>,
         format: Format,
         scrollback: u32,
     },
-    /// Asks the session's leader to open the session at the place.
-    Switch(Place<'a>),
+    /// Asks a session's leader to attach to the place.
+    Switch {
+        addr: SessionAddr<'a>,
+        place: Place<'a>,
+    },
+    /// Makes the connection a session connection of the session at the place.
+    /// `size` is that of the client's terminal; `dir` and `env` are used only
+    /// if a session is started.
+    Attach {
+        place: Place<'a>,
+        size: Size,
+        dir: Directory<'a>,
+        /// Added to the environment of the session's process: `KEY=VALUE`
+        /// entries, each followed by a NUL.
+        env: &'a [u8],
+    },
+}
+
+/// A terminal's packet, on a session connection. None is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessage<'a> {
+    /// Bytes from what the user does: keys, mouse buttons, pastes.
+    Input(&'a [u8]),
+    /// Bytes the terminal sends on its own: answers to queries, focus, mouse
+    /// motion, key releases.
+    Report(&'a [u8]),
+    Resize(Size),
+    /// Stops the flow of output; what is produced meanwhile is dropped.
+    Pause,
+    /// Starts the flow of output again: the screen as it is, then what
+    /// follows. The size is that of the client's terminal.
+    Resume(Size),
 }
 
 /// How the text of a history comes.
@@ -54,39 +83,14 @@ pub enum Format {
     Vt,
 }
 
-/// The session to open: where it is, and what to start it with if it is
-/// started there.
+/// Where a session's process starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target<'a> {
-    Session(SessionAddr<'a>),
-    Group(&'a str, Spawn<'a>),
-    New(&'a str, Spawn<'a>),
-    Last(&'a str),
-}
-
-/// How to find a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Place<'a> {
-    /// The one with this address, which must exist.
-    Session(SessionAddr<'a>),
-    /// The group's most recently used one, or a new one if it has none.
-    Group(&'a str),
-    /// A new one in the group.
-    New(&'a str),
-    /// The group's most recently used one, which must exist.
-    Last(&'a str),
-}
-
-/// What a session is started with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Spawn<'a> {
-    pub size: Size,
-    /// Where the session's process starts. Empty for where the session the
-    /// connection is leaving is, or else the user's home.
-    pub dir: &'a str,
-    /// Added to the environment of the session's process: `KEY=VALUE`
-    /// entries, each followed by a NUL.
-    pub env: &'a [u8],
+pub enum Directory<'a> {
+    /// The user's home.
+    Home,
+    Path(&'a str),
+    /// Where the shell of the session at this address is.
+    Of(SessionAddr<'a>),
 }
 
 /// The size of a terminal, as in `struct winsize`.
@@ -98,189 +102,204 @@ pub struct Size {
     pub ypixel: u16,
 }
 
-impl<'a> Packet<'a> for Message<'a> {
+impl<'a> Packet<'a> for ControlMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
-            Self::Open(_) => OPEN,
             Self::List => LIST,
             Self::Rename { .. } => RENAME,
-            Self::Resume(_) => RESUME,
-            Self::Pause => PAUSE,
-            Self::Input(_) => INPUT,
-            Self::Resize(_) => RESIZE,
-            Self::Kill => KILL,
+            Self::Kill(_) => KILL,
+            Self::Send { .. } => SEND,
             Self::History { .. } => HISTORY,
-            Self::Switch(_) => SWITCH,
+            Self::Switch { .. } => SWITCH,
+            Self::Attach { .. } => ATTACH,
         }
     }
 
     fn payload_size(&self) -> usize {
         match self {
-            Self::Open(target) => target.size(),
+            Self::List => 0,
             Self::Rename { addr, name } => addr.size() + str_size(name),
-            Self::Resume(_) | Self::Resize(_) => Size::SIZE,
-            Self::Input(bytes) => bytes.len(),
-            Self::History { .. } => 1 + 4,
-            Self::Switch(place) => place.size(),
-            Self::List | Self::Pause | Self::Kill => 0,
+            Self::Kill(addr) => addr.size(),
+            Self::Send { addr, bytes } => addr.size() + bytes.len(),
+            Self::History { addr, .. } => addr.size() + 1 + 4,
+            Self::Switch { addr, place } => addr.size() + place.size(),
+            Self::Attach {
+                place, dir, env, ..
+            } => place.size() + Size::SIZE + dir.size() + env.len(),
         }
     }
 
     fn write(&self, w: &mut Writer<'_>) {
         match *self {
-            Self::Open(target) => target.write(w),
+            Self::List => {}
             Self::Rename { addr, name } => {
                 addr.write(w);
                 w.str(name);
             }
-            Self::Resume(size) | Self::Resize(size) => size.write(w),
-            Self::Input(bytes) => w.bytes(bytes),
-            Self::History { format, scrollback } => {
+            Self::Kill(addr) => addr.write(w),
+            Self::Send { addr, bytes } => {
+                addr.write(w);
+                w.bytes(bytes);
+            }
+            Self::History {
+                addr,
+                format,
+                scrollback,
+            } => {
+                addr.write(w);
                 format.write(w);
                 w.u32(scrollback);
             }
-            Self::Switch(place) => place.write(w),
-            Self::List | Self::Pause | Self::Kill => {}
+            Self::Switch { addr, place } => {
+                addr.write(w);
+                place.write(w);
+            }
+            Self::Attach {
+                place,
+                size,
+                dir,
+                env,
+            } => {
+                place.write(w);
+                size.write(w);
+                dir.write(w);
+                w.bytes(env);
+            }
         }
     }
 
     fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError> {
         Ok(match packet_type {
-            OPEN => Self::Open(Target::read(r)?),
             LIST => Self::List,
             RENAME => Self::Rename {
                 addr: SessionAddr::read(r)?,
                 name: r.str()?,
             },
-            RESUME => Self::Resume(Size::read(r)?),
-            PAUSE => Self::Pause,
-            INPUT => Self::Input(r.rest()),
-            RESIZE => Self::Resize(Size::read(r)?),
-            KILL => Self::Kill,
+            KILL => Self::Kill(SessionAddr::read(r)?),
+            SEND => Self::Send {
+                addr: SessionAddr::read(r)?,
+                bytes: r.rest(),
+            },
             HISTORY => Self::History {
+                addr: SessionAddr::read(r)?,
                 format: Format::read(r)?,
                 scrollback: r.u32()?,
             },
-            SWITCH => Self::Switch(Place::read(r)?),
+            SWITCH => Self::Switch {
+                addr: SessionAddr::read(r)?,
+                place: Place::read(r)?,
+            },
+            ATTACH => {
+                let (place, size, dir) = (Place::read(r)?, Size::read(r)?, Directory::read(r)?);
+                let env = r.rest();
+                if !env.is_empty() && !env.ends_with(&[0]) {
+                    return Err(DecodeError::Malformed("environment does not end with NUL"));
+                }
+                Self::Attach {
+                    place,
+                    size,
+                    dir,
+                    env,
+                }
+            }
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
 }
 
-impl<'a> Target<'a> {
-    /// The target `place` names, with `spawn` if it may start a session.
-    pub fn new(place: Place<'a>, spawn: Spawn<'a>) -> Self {
-        match place {
-            Place::Session(addr) => Self::Session(addr),
-            Place::Group(group) => Self::Group(group, spawn),
-            Place::New(group) => Self::New(group, spawn),
-            Place::Last(group) => Self::Last(group),
-        }
-    }
-
-    fn place(&self) -> Place<'a> {
-        match *self {
-            Self::Session(addr) => Place::Session(addr),
-            Self::Group(group, _) => Place::Group(group),
-            Self::New(group, _) => Place::New(group),
-            Self::Last(group) => Place::Last(group),
-        }
-    }
-
-    fn spawn(&self) -> Option<&Spawn<'a>> {
+impl<'a> Packet<'a> for SessionMessage<'a> {
+    fn packet_type(&self) -> u8 {
         match self {
-            Self::Group(_, spawn) | Self::New(_, spawn) => Some(spawn),
-            Self::Session(_) | Self::Last(_) => None,
+            Self::Input(_) => INPUT,
+            Self::Report(_) => REPORT,
+            Self::Resize(_) => RESIZE,
+            Self::Pause => PAUSE,
+            Self::Resume(_) => RESUME,
         }
     }
 
-    fn size(&self) -> usize {
-        self.place().size() + self.spawn().map_or(0, Spawn::size)
+    fn payload_size(&self) -> usize {
+        match self {
+            Self::Input(bytes) | Self::Report(bytes) => bytes.len(),
+            Self::Resize(_) | Self::Resume(_) => Size::SIZE,
+            Self::Pause => 0,
+        }
     }
 
     fn write(&self, w: &mut Writer<'_>) {
-        self.place().write(w);
-        if let Some(spawn) = self.spawn() {
-            spawn.write(w);
-        }
-    }
-
-    fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
-        Ok(match Place::read(r)? {
-            Place::Session(addr) => Self::Session(addr),
-            Place::Group(group) => Self::Group(group, Spawn::read(r)?),
-            Place::New(group) => Self::New(group, Spawn::read(r)?),
-            Place::Last(group) => Self::Last(group),
-        })
-    }
-}
-
-impl<'a> Place<'a> {
-    pub(crate) fn size(&self) -> usize {
-        1 + match self {
-            Self::Session(addr) => addr.size(),
-            Self::Group(group) | Self::New(group) | Self::Last(group) => str_size(group),
-        }
-    }
-
-    pub(crate) fn write(&self, w: &mut Writer<'_>) {
-        w.u8(match self {
-            Self::Session(_) => 0,
-            Self::Group(_) => 1,
-            Self::New(_) => 2,
-            Self::Last(_) => 3,
-        });
         match *self {
-            Self::Session(addr) => addr.write(w),
-            Self::Group(group) | Self::New(group) | Self::Last(group) => w.str(group),
+            Self::Input(bytes) | Self::Report(bytes) => w.bytes(bytes),
+            Self::Resize(size) | Self::Resume(size) => size.write(w),
+            Self::Pause => {}
         }
     }
 
-    pub(crate) fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
-        Ok(match r.u8()? {
-            0 => Self::Session(SessionAddr::read(r)?),
-            1 => Self::Group(r.str()?),
-            2 => Self::New(r.str()?),
-            3 => Self::Last(r.str()?),
-            _ => return Err(DecodeError::Malformed("unknown place")),
+    fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(match packet_type {
+            INPUT => Self::Input(r.rest()),
+            REPORT => Self::Report(r.rest()),
+            RESIZE => Self::Resize(Size::read(r)?),
+            PAUSE => Self::Pause,
+            RESUME => Self::Resume(Size::read(r)?),
+            other => return Err(DecodeError::UnknownType(other)),
         })
     }
 }
 
 impl Format {
+    const PLAIN: u8 = 0;
+    const VT: u8 = 1;
+
     fn write(self, w: &mut Writer<'_>) {
         w.u8(match self {
-            Self::Plain => 0,
-            Self::Vt => 1,
+            Self::Plain => Self::PLAIN,
+            Self::Vt => Self::VT,
         });
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            0 => Ok(Self::Plain),
-            1 => Ok(Self::Vt),
+            Self::PLAIN => Ok(Self::Plain),
+            Self::VT => Ok(Self::Vt),
             _ => Err(DecodeError::Malformed("unknown format")),
         }
     }
 }
 
-impl<'a> Spawn<'a> {
+impl<'a> Directory<'a> {
+    const HOME: u8 = 0;
+    const PATH: u8 = 1;
+    const OF: u8 = 2;
+
     fn size(&self) -> usize {
-        Size::SIZE + str_size(self.dir) + self.env.len()
+        1 + match self {
+            Self::Home => 0,
+            Self::Path(path) => str_size(path),
+            Self::Of(addr) => addr.size(),
+        }
     }
 
     fn write(&self, w: &mut Writer<'_>) {
-        self.size.write(w);
-        w.str(self.dir);
-        w.bytes(self.env);
+        match *self {
+            Self::Home => w.u8(Self::HOME),
+            Self::Path(path) => {
+                w.u8(Self::PATH);
+                w.str(path);
+            }
+            Self::Of(addr) => {
+                w.u8(Self::OF);
+                addr.write(w);
+            }
+        }
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
-        let (size, dir, env) = (Size::read(r)?, r.str()?, r.rest());
-        if !env.is_empty() && !env.ends_with(&[0]) {
-            return Err(DecodeError::Malformed("environment does not end with NUL"));
-        }
-        Ok(Self { size, dir, env })
+        Ok(match r.u8()? {
+            Self::HOME => Self::Home,
+            Self::PATH => Self::Path(r.str()?),
+            Self::OF => Self::Of(SessionAddr::read(r)?),
+            _ => return Err(DecodeError::Malformed("unknown directory")),
+        })
     }
 }
 

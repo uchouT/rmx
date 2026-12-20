@@ -1,15 +1,16 @@
-//! A session's thread. It owns the PTY, the terminal state and the
-//! connections whose current session it is, and shares none of them. What
-//! their packets come to is for [`rmx_core::Session`] to decide.
+//! A session's thread. It owns the PTY, the terminal state and the session
+//! connections, and shares none of them. What their packets come to is for
+//! [`rmx_core::Session`] to decide.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mio::net::UnixStream;
@@ -19,13 +20,12 @@ use rmx_core::session::{Outcome, Step};
 use rmx_core::{Conn, ConnId};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::Size;
-use rmx_proto::server::{self, Exit};
+use rmx_proto::daemon::{self, Exit};
 use rmx_vt::Terminal;
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
 
 use crate::pty::{self, Pty};
-use crate::sys;
 
 const WAKE: Token = Token(0);
 const MASTER: Token = Token(1);
@@ -37,7 +37,7 @@ const READ_CHUNK: usize = 64 * 1024;
 const READ_BUDGET: usize = 4 * READ_CHUNK;
 /// How long a killed session's process gets to exit on the hangup.
 const HANGUP_GRACE: Duration = Duration::from_secs(2);
-/// How long clients get to take a session's last output.
+/// How long connections get to take a session's last output.
 const FAREWELL: Duration = Duration::from_secs(1);
 
 pub(crate) type ClientConn = Conn<UnixStream>;
@@ -45,45 +45,37 @@ type State = rmx_core::Session<Terminal>;
 
 /// What the control thread sends a session.
 pub(crate) enum Command {
-    /// A connection whose current session this is from now on. `name` is
-    /// the session's display name.
-    Open { conn: ClientConn, name: String },
-    /// The answer to a packet the session passed on, for the connection the
-    /// packet came from.
-    Answer { conn: ConnId, packet: Vec<u8> },
+    /// A session connection of this session from now on, whose terminal has
+    /// `size`. `name` is the session's display name.
+    Attach {
+        conn: ClientConn,
+        name: String,
+        size: Size,
+    },
+    /// A control connection whose next packet is a request about this
+    /// session. It goes back once the request is answered.
+    Visit { conn: ClientConn },
 }
 
 /// What a session sends the control thread.
 pub(crate) enum Event {
-    /// A connection which has no current session any more.
-    Returned {
-        conn: ClientConn,
-        /// Where the session it left is.
-        dir: Option<PathBuf>,
-    },
-    /// A packet which is the control thread's to answer. The connection it
-    /// came from stays with the session, which sends on the answer.
-    Ask {
-        group: String,
-        id: u32,
-        conn: ConnId,
-        packet: Vec<u8>,
-    },
-    /// A connection became a client of the session.
-    Used { group: String, id: u32 },
-    /// The session is gone. Its connections come with the news, so that
-    /// none of them finds the session again.
-    Exited {
-        group: String,
-        id: u32,
-        conns: Vec<ClientConn>,
-    },
+    /// A control connection whose request is answered.
+    Returned { conn: ClientConn },
+    /// The session is gone. Its session connections are told after this,
+    /// so that one which moves on does not find it.
+    Exited { group: String, id: u32 },
 }
 
 /// How a session reaches the control thread.
 pub(crate) type Control = Mailbox<Event>;
+
 /// How the control thread reaches a session.
-pub(crate) type Handle = Mailbox<Command>;
+pub(crate) struct Handle {
+    pub mailbox: Mailbox<Command>,
+    /// The process of the session's shell.
+    pub pid: u32,
+    pub thread: JoinHandle<()>,
+}
 
 /// The way into a thread: a channel, and a waker for the poll the thread
 /// waits on, so that it looks into the channel.
@@ -118,9 +110,8 @@ impl<T> Clone for Mailbox<T> {
     }
 }
 
-/// Starts a session's thread. The session's process is started by that
-/// thread; if that fails, the client whose open started the session is told.
-/// However the session fails to start, its end is reported as any end is.
+/// Starts a session's process, then the thread which runs the session. Once
+/// the process runs, the session's end is reported however it comes.
 pub(crate) fn spawn(
     addr: SessionAddr<'_>,
     size: Size,
@@ -128,83 +119,66 @@ pub(crate) fn spawn(
     env: &[u8],
     control: Control,
 ) -> io::Result<Handle> {
-    // First: whatever fails from here on, the session's end is reported.
-    let mut ended = Ended {
+    let pty = Pty::spawn(addr, size, dir, env)?;
+    let pid = pty.child.id();
+    // From here on, whatever fails, the session's end is reported.
+    let ended = Ended {
         group: addr.group.to_owned(),
         id: addr.id,
         control,
-        conns: Vec::new(),
+        reported: Cell::new(false),
     };
     let poll = Poll::new()?;
-    let (handle, receiver) = Mailbox::new(poll.registry(), WAKE)?;
+    let (mailbox, commands) = Mailbox::new(poll.registry(), WAKE)?;
 
-    let (dir, env) = (dir.map(Path::to_owned), env.to_owned());
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name(format!("{}:{}", addr.group, addr.id))
-        .spawn(move || {
-            let addr = SessionAddr {
-                group: &ended.group,
-                id: ended.id,
-            };
-            let dir = dir.as_deref();
-            match Session::start(addr, size, dir, &env, poll, &receiver, &ended.control) {
+        .spawn(
+            move || match Session::start(size, pty, poll, &commands, &ended) {
                 Ok(mut session) => {
                     let exit = session.run();
-                    ended.conns.extend(session.farewell(exit));
+                    session.farewell(exit);
                 }
-                Err(e) => {
-                    eprintln!("rmx: {}:{}: {e}", addr.group, addr.id);
-                    refuse(&receiver, &ended.control, e);
-                }
-            }
-        })?;
-    Ok(handle)
+                Err(e) => eprintln!("rmx: {}:{}: {e}", ended.group, ended.id),
+            },
+        )?;
+    Ok(Handle {
+        mailbox,
+        pid,
+        thread,
+    })
 }
 
-/// Tells the control thread that the session is gone when its thread ends,
-/// however it ends.
+/// How a session reaches the control thread, which is told that the session
+/// is gone when its thread ends, however it ends, if not before.
 struct Ended {
     group: String,
     id: u32,
     control: Control,
-    /// The session's connections, once they are told.
-    conns: Vec<ClientConn>,
+    reported: Cell<bool>,
+}
+
+impl Ended {
+    /// Tells the control thread that the session is gone, once.
+    fn report(&self) {
+        if !self.reported.replace(true) {
+            let (group, id) = (self.group.clone(), self.id);
+            let _ = self.control.post(Event::Exited { group, id });
+        }
+    }
 }
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let (group, id) = (std::mem::take(&mut self.group), self.id);
-        let conns = std::mem::take(&mut self.conns);
-        let _ = self.control.post(Event::Exited { group, id, conns });
+        self.report();
     }
-}
-
-/// Tells the client whose open started a session that it could not be
-/// started.
-fn refuse(commands: &Receiver<Command>, control: &Control, error: io::Error) {
-    if let Ok(Command::Open { mut conn, .. }) = commands.recv() {
-        let errno = error.raw_os_error().unwrap_or(0);
-        let _ = conn.send(&server::Message::Error(server::Error::Spawn { errno }));
-        let _ = control.post(Event::Returned { conn, dir: None });
-    }
-}
-
-/// What reading a connection came to.
-enum Read {
-    /// It stays: everything it has sent so far is dealt with, or waits for
-    /// the control thread's answer.
-    Stays,
-    /// It has left for another session.
-    Leaving,
-    /// It hung up, or does not speak the protocol.
-    Gone,
 }
 
 struct Session<'a> {
     addr: SessionAddr<'a>,
     poll: Poll,
     commands: &'a Receiver<Command>,
-    control: &'a Control,
+    ended: &'a Ended,
 
     /// `None` once the session was killed.
     master: Option<OwnedFd>,
@@ -215,25 +189,27 @@ struct Session<'a> {
 
     state: State,
     conns: BTreeMap<ConnId, ClientConn>,
-    /// A connection asked for the session to be ended.
+    /// A request asked for the session to be ended.
     killed: bool,
 }
 
 impl<'a> Session<'a> {
     fn start(
-        addr: SessionAddr<'a>,
         size: Size,
-        dir: Option<&Path>,
-        env: &[u8],
+        pty: Pty,
         poll: Poll,
         commands: &'a Receiver<Command>,
-        control: &'a Control,
+        ended: &'a Ended,
     ) -> io::Result<Self> {
+        let addr = SessionAddr {
+            group: &ended.group,
+            id: ended.id,
+        };
         let Pty {
             master,
             child,
             exited,
-        } = Pty::spawn(addr, size, dir, env)?;
+        } = pty;
         let terminal = Terminal::new(size).map_err(io::Error::other)?;
 
         let both = Interest::READABLE | Interest::WRITABLE;
@@ -249,7 +225,7 @@ impl<'a> Session<'a> {
             addr,
             poll,
             commands,
-            control,
+            ended,
             master: Some(master),
             child,
             exited,
@@ -278,8 +254,10 @@ impl<'a> Session<'a> {
                     WAKE => {
                         while let Ok(command) = self.commands.try_recv() {
                             match command {
-                                Command::Open { conn, name } => self.open(conn, &name),
-                                Command::Answer { conn, packet } => self.answer(conn, &packet),
+                                Command::Attach { conn, name, size } => {
+                                    self.attach(conn, &name, size);
+                                }
+                                Command::Visit { conn } => self.visit(conn),
                             }
                         }
                     }
@@ -312,9 +290,10 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Takes in a connection.
-    fn open(&mut self, mut conn: ClientConn, name: &str) {
-        let (id, opened) = self.state.join(name);
+    /// Takes in a session connection.
+    fn attach(&mut self, mut conn: ClientConn, name: &str, size: Size) {
+        let (id, Outcome { send, resize, .. }) = self.state.join(name, size);
+        self.resize(resize);
         let token = Token(id.0 + FIRST_CLIENT);
         let both = Interest::READABLE | Interest::WRITABLE;
         if self
@@ -325,23 +304,32 @@ impl<'a> Session<'a> {
         {
             return self.gone(id);
         }
-        conn.send_raw(&opened);
-        // Not left for later: what the client sent behind its open may be
-        // what keeps this thread busy, as a kill does.
-        let _ = conn.flush();
+        conn.send_raw(&send);
         self.conns.insert(id, conn);
-        // That is in the connection already, and no event will tell.
+        // Packets which came behind the attach were read with it, and the
+        // poll would not tell of them.
         self.read_client(id);
     }
 
-    /// Passes on the control thread's answer, and reads on.
-    fn answer(&mut self, id: ConnId, packet: &[u8]) {
-        let Some(conn) = self.conns.get_mut(&id) else {
-            return;
-        };
-        conn.send_raw(packet);
-        self.state.answered(id);
-        self.read_client(id);
+    /// Answers the request a control connection was handed over for, and
+    /// gives the connection back.
+    fn visit(&mut self, mut conn: ClientConn) {
+        if let Ok(Some(packet)) = conn.raw() {
+            let Outcome { send, then, .. } = self.state.request(packet);
+            match then {
+                Step::Input => self.write_input(),
+                // Hung up before the answer goes out.
+                Step::Kill => {
+                    self.hang_up();
+                    self.killed = true;
+                }
+                Step::Tell { conn, send } => self.tell(conn, &send),
+                Step::Next | Step::Close => {}
+            }
+            conn.skip();
+            conn.send_raw(&send);
+        }
+        let _ = self.ended.control.post(Event::Returned { conn });
     }
 
     fn read_client(&mut self, id: ConnId) {
@@ -350,25 +338,17 @@ impl<'a> Session<'a> {
         let Some(mut conn) = self.conns.remove(&id) else {
             return;
         };
-        match self.serve(id, &mut conn) {
-            Read::Stays => {
-                if flush(&mut self.state, self.master.as_ref(), id, &mut conn) {
-                    self.conns.insert(id, conn);
-                } else {
-                    self.gone(id);
-                }
-            }
-            Read::Leaving => {
-                let _ = self.poll.registry().deregister(conn.stream_mut());
-                let dir = self.dir();
-                let _ = self.control.post(Event::Returned { conn, dir });
-            }
-            Read::Gone => self.gone(id),
+        if self.serve(id, &mut conn) && flush(&mut self.state, self.master.as_ref(), id, &mut conn)
+        {
+            self.conns.insert(id, conn);
+        } else {
+            self.gone(id);
         }
     }
 
-    /// Carries out what a connection has sent.
-    fn serve(&mut self, id: ConnId, conn: &mut ClientConn) -> Read {
+    /// Carries out what a session connection has sent. Returns whether it is
+    /// still there.
+    fn serve(&mut self, id: ConnId, conn: &mut ClientConn) -> bool {
         loop {
             loop {
                 let packet = match conn.raw() {
@@ -376,9 +356,9 @@ impl<'a> Session<'a> {
                     Ok(None) => break,
                     // Where the next packet starts cannot be relied on.
                     Err(e) => {
-                        let _ = conn.send(&server::Message::Error(e.into()));
+                        let _ = conn.send(&daemon::SessionMessage::Error(e.into()));
                         let _ = conn.flush();
-                        return Read::Gone;
+                        return false;
                     }
                 };
                 let Outcome { send, resize, then } = self.state.process(id, packet);
@@ -386,36 +366,28 @@ impl<'a> Session<'a> {
                 match then {
                     Step::Next => {}
                     Step::Input => self.write_input(),
-                    Step::Joined => {
-                        let (group, id) = (self.addr.group.to_owned(), self.addr.id);
-                        let _ = self.control.post(Event::Used { group, id });
-                    }
                     Step::Kill => self.killed = true,
-                    Step::Tell { conn: to, send } if to == id => conn.send_raw(&send),
                     Step::Tell { conn: to, send } => self.tell(to, &send),
-                    Step::Ask => self.ask(id, packet),
-                    Step::Wait => return Read::Stays,
-                    Step::Leave => return Read::Leaving,
                     Step::Close => {
                         conn.send_raw(&send);
                         let _ = conn.flush();
-                        return Read::Gone;
+                        return false;
                     }
                 }
                 conn.skip();
                 conn.send_raw(&send);
             }
             match conn.fill() {
-                Ok(0) => return Read::Gone,
+                Ok(0) => return false,
                 Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Read::Stays,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Read::Gone,
+                Err(_) => return false,
             }
         }
     }
 
-    /// Sends packets to a connection other than the one being read.
+    /// Sends packets to a session connection.
     fn tell(&mut self, id: ConnId, send: &[u8]) {
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.send_raw(send);
@@ -434,28 +406,11 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// A connection hung up, or was closed.
+    /// A session connection hung up, or was closed.
     fn gone(&mut self, id: ConnId) {
         self.conns.remove(&id);
         let resize = self.state.leave(id);
         self.resize(resize);
-    }
-
-    /// Where the session is: the working directory of its shell.
-    fn dir(&self) -> Option<PathBuf> {
-        sys::cwd(self.child.id())
-    }
-
-    /// Passes a packet on to the control thread, which answers it.
-    fn ask(&self, conn: ConnId, packet: &[u8]) {
-        let (group, id) = (self.addr.group.to_owned(), self.addr.id);
-        let packet = packet.to_owned();
-        let _ = self.control.post(Event::Ask {
-            group,
-            id,
-            conn,
-            packet,
-        });
     }
 
     fn resize(&self, size: Option<Size>) {
@@ -521,15 +476,21 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Ends the session as closing its terminal window would: the PTY goes
-    /// away, which hangs up the processes on it.
-    fn kill(&mut self) -> Exit {
+    /// Closes the PTY, as closing its terminal window would: the processes on
+    /// it are hung up.
+    fn hang_up(&mut self) {
         if let Some(master) = self.master.take() {
             let _ = self
                 .poll
                 .registry()
                 .deregister(&mut SourceFd(&master.as_raw_fd()));
         }
+    }
+
+    /// Ends the session: hangs up, and waits a moment for the process to
+    /// exit before it is killed.
+    fn kill(&mut self) -> Exit {
+        self.hang_up();
         if !wait_for(&self.exited, PollFlags::IN, Instant::now() + HANGUP_GRACE) {
             let _ = self.child.kill();
         }
@@ -548,12 +509,15 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Tells every connection that the session is over and lets it take what
-    /// is still queued for it. Returns them, for the control thread.
-    fn farewell(&mut self, exit: Exit) -> Vec<ClientConn> {
+    /// Tells every session connection that the session is over, lets it take
+    /// what is still queued for it, and closes it. Requests which came too
+    /// late are answered as for a session which is gone.
+    fn farewell(&mut self, exit: Exit) {
+        // The control thread hears it first: a client which moves on once
+        // told must not be handed back to this session.
+        self.ended.report();
         let deadline = Instant::now() + FAREWELL;
         let exited = self.state.exited(exit);
-        let mut conns = Vec::new();
         for mut conn in std::mem::take(&mut self.conns).into_values() {
             conn.send_raw(&exited);
             while let Ok(false) = conn.flush() {
@@ -561,15 +525,26 @@ impl<'a> Session<'a> {
                     break;
                 }
             }
-            let _ = self.poll.registry().deregister(conn.stream_mut());
-            conns.push(conn);
         }
-        conns
+        // Until the control thread lets go of the mailbox, which it does once
+        // it has heard.
+        while let Ok(command) = self.commands.recv() {
+            let mut conn = match command {
+                Command::Attach { conn, .. } => conn,
+                Command::Visit { mut conn } => {
+                    conn.skip();
+                    conn
+                }
+            };
+            let gone = daemon::ControlMessage::Error(daemon::Error::NoSession);
+            let _ = conn.send(&gone);
+            let _ = self.ended.control.post(Event::Returned { conn });
+        }
     }
 }
 
-/// Writes what is queued for a connection, and queues the screen for a
-/// client which has caught up. Returns whether the connection is still there.
+/// Writes what is queued for a connection, and queues the screen for one
+/// which has caught up. Returns whether the connection is still there.
 fn flush(state: &mut State, master: Option<&OwnedFd>, id: ConnId, conn: &mut ClientConn) -> bool {
     loop {
         if conn.flush().is_err() {

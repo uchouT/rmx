@@ -49,6 +49,6 @@ jobs:
           bin: rmx
           target: ${{ matrix.target }}
           tar: unix
-          include: LICENSE,CHANGELOG.md
+          include: LICENSE,CHANGELOG.md,README.md,rmx-select
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}

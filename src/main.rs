@@ -11,8 +11,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use rmx_proto::client::Format;
-use rmx_proto::{MAX_PAYLOAD, client, server};
+use rmx_proto::MAX_PAYLOAD;
+use rmx_proto::client::{ControlMessage, Format};
+use rmx_proto::daemon::ControlMessage as Answer;
 
 use self::target::{Session, Target};
 
@@ -40,7 +41,7 @@ while attached, press ctrl-b and then:
   c       new session in the group
   h, l    previous, next session of the group
   j, k    next, previous group, at the session used last
-  s       open a popup to pick a session ($RMX_POPUP, or fzf)
+  s       run $RMX_POPUP, if set, to pick a session
   ctrl-b  send ctrl-b";
 
 fn main() -> ExitCode {
@@ -66,12 +67,12 @@ fn run() -> Result<()> {
         ["ls" | "list"] => list(),
         ["kill", target] => {
             let target: Target = target.parse()?;
-            send(&[target.open()?, client::Message::Kill])
+            request(&[ControlMessage::Kill(target.addr()?)])
         }
         ["rename", target, name] => {
             let target: Target = target.parse()?;
             let addr = target.addr()?;
-            send(&[client::Message::Rename { addr, name }])
+            request(&[ControlMessage::Rename { addr, name }])
         }
         ["send", target] => {
             let mut bytes = Vec::new();
@@ -90,9 +91,9 @@ fn list() -> Result<()> {
     let Some(mut conn) = daemon::connect()? else {
         return Ok(());
     };
-    conn.send(&client::Message::List)?;
+    conn.send(&ControlMessage::List)?;
     match daemon::reply(&mut conn)? {
-        server::Message::Sessions(sessions) => {
+        Answer::Sessions(sessions) => {
             // A third field marks the session this runs in.
             let here = std::env::var("RMX_SESSION").ok();
             for session in sessions {
@@ -112,9 +113,14 @@ fn list() -> Result<()> {
 
 /// Writes bytes to a session's PTY, as the user's typing is.
 fn input(target: &Target, bytes: &[u8]) -> Result<()> {
-    let mut packets = vec![target.open()?];
-    packets.extend(bytes.chunks(MAX_PAYLOAD).map(client::Message::Input));
-    send(&packets)
+    let addr = target.addr()?;
+    // What a packet holds besides the bytes: the address.
+    let room = MAX_PAYLOAD - (4 + addr.group.len() + 4);
+    let chunks = bytes.chunks(room.max(1));
+    let packets: Vec<_> = chunks
+        .map(|bytes| ControlMessage::Send { addr, bytes })
+        .collect();
+    request(&packets)
 }
 
 /// Prints what a session shows, as text.
@@ -140,23 +146,25 @@ fn history(args: &[&str]) -> Result<()> {
             .parse()?,
     };
 
-    let open = target.open()?;
-    let history = client::Message::History { format, scrollback };
+    let addr = target.addr()?;
+    let history = ControlMessage::History {
+        addr,
+        format,
+        scrollback,
+    };
     let Some(mut conn) = daemon::connect()? else {
         bail!("no sessions")
     };
-    conn.send(&open)?;
     conn.send(&history)?;
-    daemon::check(&mut conn)?;
     loop {
         match daemon::reply(&mut conn)? {
-            server::Message::Text(text) => {
+            Answer::Text(text) => {
                 if !print(text)? {
                     return Ok(());
                 }
             }
-            server::Message::Ok => return Ok(()),
-            server::Message::Error(error) => return Err(error.into()),
+            Answer::Ok => return Ok(()),
+            Answer::Error(error) => return Err(error.into()),
             reply => bail!("unexpected reply {reply:?}"),
         }
     }
@@ -173,14 +181,14 @@ fn print(bytes: &[u8]) -> Result<bool> {
     }
 }
 
-/// Sends the packets in one go; the daemon's answer to the first tells
-/// whether it worked.
-fn send(packets: &[client::Message<'_>]) -> Result<()> {
+/// Sends the requests in one go, and fails with the first which did not
+/// work.
+fn request(requests: &[ControlMessage<'_>]) -> Result<()> {
     let Some(mut conn) = daemon::connect()? else {
         bail!("no sessions")
     };
-    for packet in packets {
-        conn.send(packet)?;
+    for request in requests {
+        conn.send(request)?;
     }
-    daemon::check(&mut conn)
+    requests.iter().try_for_each(|_| daemon::check(&mut conn))
 }

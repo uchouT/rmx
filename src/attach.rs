@@ -10,21 +10,23 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
-use rmx_core::client::{Move, Outcome, Step};
-use rmx_proto::client;
-use rmx_proto::server::{self, Exit};
+use rmx_core::client::{Link, Move, Outcome, Step};
+use rmx_proto::client::ControlMessage;
+use rmx_proto::daemon::{self, Exit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook_mio::v1_0::Signals;
 
-use crate::daemon::{self, DaemonConn};
+use crate::daemon::DaemonConn;
 use crate::popup;
 use crate::prefix::{Event, Prefix};
 use crate::target::{Session, Target};
 use crate::tty::Tty;
 
 const STDIN: Token = Token(0);
-const DAEMON: Token = Token(1);
-const SIGNALS: Token = Token(2);
+const SESSION: Token = Token(1);
+const PENDING: Token = Token(2);
+const SIGNALS: Token = Token(3);
+const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
 
 /// The variables which describe where the client runs rather than where the
 /// daemon does: a new session gets the client's.
@@ -71,7 +73,7 @@ pub fn run(target: Target) -> Result<()> {
         End::Exited(Exit::Signal(signal)) => println!("[{shown} was killed by signal {signal}]"),
         End::Failed(error) => {
             let context = match current {
-                Some(current) => format!("switching from {current}"),
+                Some(current) => format!("attached to {current}"),
                 None => format!("attaching to {target}"),
             };
             return Err(error).context(context);
@@ -80,36 +82,46 @@ pub fn run(target: Target) -> Result<()> {
     Ok(())
 }
 
-/// Has the client which leads `current` switch to `target`.
+/// Has the terminal which leads `current` switch to `target`.
 fn switch(current: &Target, target: &Target) -> Result<()> {
-    let mut conn = daemon::connect()?.context("no sessions")?;
-    conn.send(&current.open()?)?;
-    conn.send(&client::Message::Switch(target.place()))?;
-    daemon::check(&mut conn)?;
-    daemon::check(&mut conn)
+    let addr = current.addr()?;
+    let place = target.place();
+    crate::request(&[ControlMessage::Switch { addr, place }])
 }
 
 /// How being attached ends.
 enum End {
     Detached,
-    /// The current session ended.
+    /// The current session ended, and there was no other to go to.
     Exited(Exit),
-    /// The daemon refused an open, which left the client without a session.
-    Failed(server::Error),
+    /// The daemon refused to attach the terminal, or hung up on it.
+    Failed(daemon::Error),
 }
 
-/// One connection to the daemon, whichever sessions it moves through.
+/// What is left to do after a packet, once its bytes are dropped.
+enum Then {
+    Next,
+    Connect,
+    Attached,
+    Abandon,
+    End(End),
+}
+
+/// A terminal attached through one session connection at a time. Moving it
+/// to another session takes a second connection, which replaces the first
+/// once it is attached.
 struct Attached {
     tty: Tty,
     poll: Poll,
     signals: Signals,
     prefix: Prefix,
-    conn: DaemonConn,
+    session: Option<DaemonConn>,
+    pending: Option<DaemonConn>,
     client: rmx_core::Client,
 }
 
 impl Attached {
-    /// Connects to the daemon and opens `target`.
+    /// Connects to the daemon and attaches to `target`.
     fn new(target: &Target) -> Result<Self> {
         // First, because it is what tells a terminal from anything else.
         let tty = Tty::raw()?;
@@ -124,38 +136,35 @@ impl Attached {
 
         // An existing session implies a running daemon; anything else may be
         // what starts one.
-        let mut conn = match target.session {
-            Session::Id(_) => daemon::connect()?.context("no sessions")?,
-            _ => daemon::connect_or_start()?,
+        let conn = match target.session {
+            Session::Id(_) => crate::daemon::connect()?.context("no sessions")?,
+            _ => crate::daemon::connect_or_start()?,
         };
-        conn.stream().set_nonblocking(true)?;
-        let both = Interest::READABLE | Interest::WRITABLE;
-        let fd = conn.stream().as_raw_fd();
-        poll.registry().register(&mut SourceFd(&fd), DAEMON, both)?;
-
         let mut client = rmx_core::Client::new(tty.size()?, client_env());
-        // A session the first open starts is where the client was started;
+        // A session the first attach starts is where the client was started;
         // one started later is where the session left for it is.
         let dir = std::env::current_dir()
             .ok()
-            .and_then(|dir| dir.into_os_string().into_string().ok())
+            .and_then(|dir| dir.into_os_string().into_string().ok());
+        let send = client
+            .attach(target.place(), dir.as_deref())
             .unwrap_or_default();
-        conn.send_raw(&client.open(target.place(), &dir));
 
-        Ok(Self {
+        let mut attached = Self {
             tty,
             poll,
             signals,
             prefix: Prefix::default(),
-            conn,
+            session: None,
+            pending: None,
             client,
-        })
+        };
+        attached.add_pending(conn, &send)?;
+        Ok(attached)
     }
 
     fn run(&mut self) -> Result<End> {
-        // A daemon which hangs up after the session ended went with it.
         let end = self.pass();
-        let end = end.or_else(|e| self.client.exited().map(End::Exited).ok_or(e));
         self.tty.reset()?;
         end
     }
@@ -165,27 +174,39 @@ impl Attached {
     fn pass(&mut self) -> Result<End> {
         let mut events = Events::with_capacity(8);
         let mut typed = vec![0; 64 * 1024];
-        let mut more_output = false;
+        let (mut more_session, mut more_pending) = (false, false);
         loop {
-            if more_output {
-                match self.receive()? {
+            if more_pending {
+                if let Received::End(end) = self.receive(Link::Pending)? {
+                    return Ok(end);
+                }
+                more_pending = false;
+                // It may be the session connection now, with output behind
+                // its answer.
+                more_session = true;
+            }
+            if more_session {
+                match self.receive(Link::Session)? {
                     Received::End(end) => return Ok(end),
-                    Received::All => more_output = false,
+                    Received::All => more_session = false,
                     Received::Some => {}
                 }
             }
-            self.conn.flush()?;
+            if let Some(end) = self.flush()? {
+                return Ok(end);
+            }
 
             match self
                 .poll
-                .poll(&mut events, more_output.then_some(Duration::ZERO))
+                .poll(&mut events, more_session.then_some(Duration::ZERO))
             {
                 Err(e) if e.kind() != ErrorKind::Interrupted => return Err(e.into()),
                 _ => {}
             }
             for event in &events {
                 match event.token() {
-                    DAEMON => more_output |= event.is_readable(),
+                    SESSION => more_session |= event.is_readable(),
+                    PENDING => more_pending |= event.is_readable(),
                     STDIN => {
                         // A terminal hands over all it has in one read of
                         // this size, so there is nothing left to wait for an
@@ -201,10 +222,7 @@ impl Attached {
                     SIGNALS => {
                         for signal in self.signals.pending() {
                             match signal {
-                                SIGWINCH => {
-                                    let send = self.client.resize(self.tty.size()?);
-                                    self.conn.send_raw(&send);
-                                }
+                                SIGWINCH => self.resized()?,
                                 SIGINT | SIGQUIT => {}
                                 _ => return Ok(End::Detached),
                             }
@@ -216,36 +234,140 @@ impl Attached {
         }
     }
 
-    /// Takes what the daemon sent.
-    fn receive(&mut self) -> Result<Received> {
-        for _ in 0..OUTPUT_BUDGET {
+    /// Takes what the daemon sent on connection `link`.
+    fn receive(&mut self, link: Link) -> Result<Received> {
+        let budget = match link {
+            Link::Session => OUTPUT_BUDGET,
+            Link::Pending => usize::MAX,
+        };
+        for _ in 0..budget {
             loop {
-                let packet = match self.conn.raw() {
+                // Not through `conn`: the client is borrowed alongside.
+                let conn = match link {
+                    Link::Session => self.session.as_mut(),
+                    Link::Pending => self.pending.as_mut(),
+                };
+                let Some(conn) = conn else {
+                    return Ok(Received::All);
+                };
+                let packet = match conn.raw() {
                     Ok(Some(packet)) => packet,
                     Ok(None) => break,
                     Err(e) => return Err(e).context("reading from the daemon"),
                 };
-                let Outcome { send, then } = self.client.process(packet);
-                match then {
-                    Step::Next => {}
-                    Step::Show(bytes) => self.tty.write(bytes)?,
-                    Step::Opened => self.tty.reset()?,
-                    Step::Exited(exit) => return Ok(Received::End(End::Exited(exit))),
-                    Step::Failed(error) => return Ok(Received::End(End::Failed(error))),
-                    Step::Invalid => bail!("the daemon sent a packet which makes no sense here"),
+                let Outcome { send, then } = self.client.process(link, packet);
+                let then = match then {
+                    Step::Show(bytes) => {
+                        self.tty.write(bytes)?;
+                        Then::Next
+                    }
+                    step => then_of(step)?,
+                };
+                conn.skip();
+                if let Some(end) = self.act(link, &send, then)? {
+                    return Ok(Received::End(end));
                 }
-                self.conn.skip();
-                self.conn.send_raw(&send);
             }
-            match self.conn.fill() {
-                Ok(0) => bail!("the daemon closed the connection"),
-                Ok(_) => {}
+            let Some(conn) = self.conn(link) else {
+                return Ok(Received::All);
+            };
+            match conn.fill() {
+                Ok(0) => {}
+                Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Received::All),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e).context("reading from the daemon"),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {}
             }
+            return match self.hung_up(link)? {
+                Some(end) => Ok(Received::End(end)),
+                None => Ok(Received::All),
+            };
         }
         Ok(Received::Some)
+    }
+
+    /// Carries out what a packet on `link`, or a hang-up, came to.
+    fn act(&mut self, link: Link, send: &[u8], then: Then) -> Result<Option<End>> {
+        match then {
+            Then::Next => {
+                if let Some(conn) = self.conn(link) {
+                    conn.send_raw(send);
+                }
+            }
+            Then::Connect => return self.connect(send),
+            Then::Attached => {
+                let Some(mut conn) = self.pending.take() else {
+                    return Ok(None);
+                };
+                conn.send_raw(send);
+                let fd = conn.stream().as_raw_fd();
+                self.poll
+                    .registry()
+                    .reregister(&mut SourceFd(&fd), SESSION, BOTH)?;
+                // Dropping the old one closes it.
+                self.session = Some(conn);
+                self.tty.reset()?;
+            }
+            Then::Abandon => {
+                self.pending = None;
+                if let Some(session) = &mut self.session {
+                    session.send_raw(send);
+                }
+            }
+            Then::End(end) => return Ok(Some(end)),
+        }
+        Ok(None)
+    }
+
+    /// Makes the pending connection, and sends `send` on it.
+    fn connect(&mut self, send: &[u8]) -> Result<Option<End>> {
+        match crate::daemon::connect()? {
+            Some(conn) => {
+                self.add_pending(conn, send)?;
+                Ok(None)
+            }
+            None => self.hung_up(Link::Pending),
+        }
+    }
+
+    fn add_pending(&mut self, mut conn: DaemonConn, send: &[u8]) -> Result<()> {
+        conn.stream().set_nonblocking(true)?;
+        let fd = conn.stream().as_raw_fd();
+        self.poll
+            .registry()
+            .register(&mut SourceFd(&fd), PENDING, BOTH)?;
+        conn.send_raw(send);
+        self.pending = Some(conn);
+        Ok(())
+    }
+
+    /// The daemon closed connection `link`, or it could not be made.
+    fn hung_up(&mut self, link: Link) -> Result<Option<End>> {
+        match link {
+            Link::Session => self.session = None,
+            Link::Pending => self.pending = None,
+        }
+        let Outcome { send, then } = self.client.hung_up(link);
+        let then = then_of(then)?;
+        self.act(link, &send, then)
+    }
+
+    /// Writes what is queued on both connections.
+    fn flush(&mut self) -> Result<Option<End>> {
+        for link in [Link::Session, Link::Pending] {
+            let failed = self.conn(link).is_some_and(|conn| conn.flush().is_err());
+            if failed && let Some(end) = self.hung_up(link)? {
+                return Ok(Some(end));
+            }
+        }
+        Ok(None)
+    }
+
+    fn conn(&mut self, link: Link) -> Option<&mut DaemonConn> {
+        match link {
+            Link::Session => self.session.as_mut(),
+            Link::Pending => self.pending.as_mut(),
+        }
     }
 
     /// Takes what the user typed: input for the session, and commands.
@@ -254,7 +376,7 @@ impl Attached {
             match event {
                 Event::Forward(bytes) => {
                     let send = self.client.input(bytes);
-                    self.conn.send_raw(&send);
+                    self.queue(&send);
                 }
                 Event::Command(key) => {
                     if let Some(end) = self.command(key)? {
@@ -270,7 +392,7 @@ impl Attached {
     fn command(&mut self, key: u8) -> Result<Option<End>> {
         let to = match key {
             b'd' => return Ok(Some(End::Detached)),
-            b's' => return self.popup().map(|()| None),
+            b's' => return self.popup(),
             b'c' => Move::NewSession,
             b'h' => Move::PreviousSession,
             b'l' => Move::NextSession,
@@ -278,35 +400,73 @@ impl Attached {
             b'k' => Move::PreviousGroup,
             _ => return Ok(None),
         };
-        let send = self.client.step(to);
-        self.conn.send_raw(&send);
-        Ok(None)
+        match self.client.step(to) {
+            Some(send) => self.connect(&send),
+            None => Ok(None),
+        }
     }
 
-    /// Lends the terminal to a popup, and opens the session it picks.
-    fn popup(&mut self) -> Result<()> {
+    /// Lends the terminal to `$RMX_POPUP`, and attaches to the session it
+    /// picks. Without one, the key does nothing.
+    fn popup(&mut self) -> Result<Option<End>> {
+        let Ok(command) = std::env::var("RMX_POPUP") else {
+            return Ok(None);
+        };
         let Some(current) = self.client.current().map(Target::from) else {
-            return Ok(());
+            return Ok(None);
         };
         let send = self.client.pause();
-        self.conn.send_raw(&send);
-        self.conn.flush()?;
-        let picked = popup::run(&mut self.tty, &current)?;
+        self.queue(&send);
+        if let Some(end) = self.flush()? {
+            return Ok(Some(end));
+        }
+        let picked = popup::run(&mut self.tty, &command, &current)?;
         // Signals the popup was sent arrived here as well. Only a resize is
         // the client's business.
         for signal in self.signals.pending() {
             if signal == SIGWINCH {
-                let send = self.client.resize(self.tty.size()?);
-                self.conn.send_raw(&send);
+                self.resized()?;
             }
         }
-        let send = match picked {
-            Some(target) if target != current => self.client.open(target.place(), ""),
-            _ => self.client.resume(self.tty.size()?),
-        };
-        self.conn.send_raw(&send);
+        let picked = picked.filter(|target| *target != current);
+        match picked.and_then(|target| self.client.attach(target.place(), None)) {
+            // The session's output flows again once that is settled.
+            Some(send) => self.connect(&send),
+            None => {
+                let send = self.client.resume(self.tty.size()?);
+                self.queue(&send);
+                Ok(None)
+            }
+        }
+    }
+
+    fn resized(&mut self) -> Result<()> {
+        let send = self.client.resize(self.tty.size()?);
+        self.queue(&send);
         Ok(())
     }
+
+    /// Queues packets on the session connection, if there is one.
+    fn queue(&mut self, send: &[u8]) {
+        if let Some(session) = &mut self.session {
+            session.send_raw(send);
+        }
+    }
+}
+
+/// What is left of a step once the packet it came from is dropped.
+fn then_of(step: Step<'_>) -> Result<Then> {
+    Ok(match step {
+        // Written before.
+        Step::Next | Step::Show(_) => Then::Next,
+        Step::Connect => Then::Connect,
+        Step::Attached => Then::Attached,
+        Step::Abandon => Then::Abandon,
+        Step::Exited(exit) => Then::End(End::Exited(exit)),
+        Step::Failed(error) => Then::End(End::Failed(error)),
+        Step::Lost => bail!("the daemon closed the connection"),
+        Step::Invalid => bail!("the daemon sent a packet which makes no sense here"),
+    })
 }
 
 enum Received {

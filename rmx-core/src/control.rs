@@ -1,12 +1,12 @@
-//! The control thread's side: which sessions there are, and the packets of
-//! connections which have no current session.
+//! The control thread's side: which sessions there are, and the requests of
+//! control connections.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use rmx_proto::SessionAddr;
-use rmx_proto::client::{self, Size, Target};
-use rmx_proto::server::{self, Error, SessionInfo};
+use rmx_proto::client::{ControlMessage, Directory, Size};
+use rmx_proto::daemon::{self, Error, SessionInfo};
+use rmx_proto::{Place, SessionAddr};
 
 use crate::push;
 
@@ -15,14 +15,14 @@ use crate::push;
 #[derive(Default)]
 pub struct Control {
     groups: BTreeMap<String, BTreeMap<u32, Entry>>,
-    /// Counts uses, to tell which session of a group was used last.
+    /// Counts attaches, to tell which session of a group was used last.
     clock: u64,
 }
 
 struct Entry {
     /// Shown to the user; says nothing about which session this is.
     name: String,
-    /// When a connection last became a client, by `clock`; 0 if none did.
+    /// When a connection last attached to it, by `clock`; 0 if none did.
     used: u64,
 }
 
@@ -36,16 +36,26 @@ pub struct Outcome<'a> {
 pub enum Step<'a> {
     /// The packet is dealt with; on to the next one.
     Next,
-    /// The connection goes to this session from here on, which greets it
-    /// with `Opened`; the packet is dealt with.
+    /// The packet is a request about this session: give it the connection
+    /// with the packet still unread, for [`Session::request`]. The session
+    /// gives the connection back.
     ///
-    /// With `start`, the session is a new one, to be started first. It is
-    /// in the registry already, so that the next open finds it. One which
-    /// cannot be started ends as any session does, see
+    /// [`Session::request`]: crate::Session::request
+    Visit { addr: SessionAddr<'a> },
+    /// The connection is a session connection of this session from here on:
+    /// give it to the session for good, for [`Session::join`] with `name`
+    /// and `size`. The packet is dealt with.
+    ///
+    /// With `start`, the session is a new one, to be started first with a
+    /// PTY of `size`. It is in the registry already, so that the next attach
+    /// finds it. One which cannot be started ends as any session does, see
     /// [`exited`](Control::exited).
-    Open {
+    ///
+    /// [`Session::join`]: crate::Session::join
+    Attach {
         addr: SessionAddr<'a>,
         name: &'a str,
+        size: Size,
         start: Option<Start<'a>>,
     },
     /// Close the connection once `send` is out: where its next packet starts
@@ -55,17 +65,9 @@ pub enum Step<'a> {
 
 /// How a new session is started.
 pub struct Start<'a> {
-    pub size: Size,
-    pub dir: Dir<'a>,
+    pub dir: Directory<'a>,
     /// `KEY=VALUE` entries, each followed by a 0 byte.
     pub env: &'a [u8],
-}
-
-/// Where a session's shell starts.
-pub enum Dir<'a> {
-    Given(&'a str),
-    /// Where the session is which the connection left; the caller knows.
-    Left,
 }
 
 impl Control {
@@ -73,67 +75,49 @@ impl Control {
         self.groups.is_empty()
     }
 
-    /// Takes a packet of a connection which has no current session.
+    /// Takes a packet of a control connection.
     pub fn process<'a>(&'a mut self, packet: &'a [u8]) -> Outcome<'a> {
+        let mut send = Vec::new();
         let message = match rmx_proto::decode(packet) {
             Ok(message) => message,
             Err(e) => {
-                let mut send = Vec::new();
-                push(&mut send, &server::Message::Error(e.into()));
+                push(&mut send, &daemon::ControlMessage::Error(e.into()));
                 let then = Step::Close;
                 return Outcome { send, then };
             }
         };
-        let reply = match message {
-            client::Message::Open(target) => match self.open(target) {
-                Ok(then) => {
-                    let send = Vec::new();
+        let answer = match message {
+            ControlMessage::List => daemon::ControlMessage::Sessions(self.list()),
+            ControlMessage::Rename { addr, name } => match self.entry(addr) {
+                Ok(entry) => {
+                    entry.name = name.to_owned();
+                    daemon::ControlMessage::Ok
+                }
+                Err(error) => daemon::ControlMessage::Error(error),
+            },
+            ControlMessage::Kill(addr)
+            | ControlMessage::Send { addr, .. }
+            | ControlMessage::History { addr, .. }
+            | ControlMessage::Switch { addr, .. } => match self.entry(addr) {
+                Ok(_) => {
+                    let then = Step::Visit { addr };
                     return Outcome { send, then };
                 }
-                Err(error) => server::Message::Error(error),
+                Err(error) => daemon::ControlMessage::Error(error),
             },
-            // For a current session, and there is none.
-            client::Message::History { .. } | client::Message::Switch(_) => {
-                server::Message::Error(Error::NoSession)
-            }
-            client::Message::Resume(_)
-            | client::Message::Pause
-            | client::Message::Input(_)
-            | client::Message::Resize(_)
-            | client::Message::Kill => {
-                let send = Vec::new();
-                let then = Step::Next;
-                return Outcome { send, then };
-            }
-            question => self.reply(question),
+            ControlMessage::Attach {
+                place,
+                size,
+                dir,
+                env,
+            } => match self.attach(place, size, Start { dir, env }) {
+                Ok(then) => return Outcome { send, then },
+                Err(error) => daemon::ControlMessage::Error(error),
+            },
         };
-        let mut send = Vec::new();
-        push(&mut send, &reply);
+        push(&mut send, &answer);
         let then = Step::Next;
         Outcome { send, then }
-    }
-
-    /// Takes a question which a session passed on as it came, `List` or
-    /// `Rename`, and returns the answer, encoded. Any other packet is no
-    /// question, and is answered with `Error` `Invalid`.
-    pub fn answer(&mut self, packet: &[u8]) -> Vec<u8> {
-        let reply = match rmx_proto::decode(packet) {
-            Ok(question) => self.reply(question),
-            Err(e) => server::Message::Error(e.into()),
-        };
-        let mut send = Vec::new();
-        push(&mut send, &reply);
-        send
-    }
-
-    /// A connection became a client of a session: it is the one of its
-    /// group used last.
-    pub fn used(&mut self, addr: SessionAddr<'_>) {
-        self.clock += 1;
-        let clock = self.clock;
-        if let Ok(entry) = self.entry(addr) {
-            entry.used = clock;
-        }
     }
 
     /// A session ended, or could not be started. A group goes with its last
@@ -147,46 +131,37 @@ impl Control {
         }
     }
 
-    /// The answer to a question, which is the same whoever asks it.
-    fn reply(&mut self, question: client::Message<'_>) -> server::Message<'_> {
-        match question {
-            client::Message::List => server::Message::Sessions(self.list()),
-            client::Message::Rename { addr, name } => match self.entry(addr) {
-                Ok(entry) => {
-                    entry.name = name.to_owned();
-                    server::Message::Ok
-                }
-                Err(error) => server::Message::Error(error),
-            },
-            _ => server::Message::Error(Error::Invalid),
-        }
-    }
-
-    /// Finds the session `target` asks for, or adds the one it starts.
-    fn open<'a>(&'a mut self, target: Target<'a>) -> Result<Step<'a>, Error> {
-        let (addr, spawn) = match target {
-            Target::Session(addr) => (addr, None),
-            Target::Group(group, spawn) => match self.last_used(group) {
-                Some(id) => (SessionAddr { group, id }, None),
-                None => (self.add(group), Some(spawn)),
-            },
-            Target::New(group, spawn) => (self.add(group), Some(spawn)),
-            Target::Last(group) => {
+    /// Finds the session at `place`, or adds the one it starts, and counts
+    /// it as used.
+    fn attach<'a>(
+        &'a mut self,
+        place: Place<'a>,
+        size: Size,
+        start: Start<'a>,
+    ) -> Result<Step<'a>, Error> {
+        let (addr, start) = match place {
+            Place::Session(addr) => (addr, None),
+            Place::Last(group) => {
                 let id = self.last_used(group).ok_or(Error::NoGroup)?;
                 (SessionAddr { group, id }, None)
             }
-        };
-        let entry = self.entry(addr)?;
-        let start = spawn.map(|spawn| Start {
-            size: spawn.size,
-            dir: match spawn.dir {
-                "" => Dir::Left,
-                dir => Dir::Given(dir),
+            Place::Group(group) => match self.last_used(group) {
+                Some(id) => (SessionAddr { group, id }, None),
+                None => (self.add(group), Some(start)),
             },
-            env: spawn.env,
-        });
+            Place::New(group) => (self.add(group), Some(start)),
+        };
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entry(addr)?;
+        entry.used = clock;
         let name = &entry.name;
-        Ok(Step::Open { addr, name, start })
+        Ok(Step::Attach {
+            addr,
+            name,
+            size,
+            start,
+        })
     }
 
     /// Adds a session to `group`, with an id one past the highest there.

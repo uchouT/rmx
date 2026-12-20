@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Prefix keys, after `ctrl-b`: `d` detach, `c` new session, `h`/`l` previous
   and next session, `j`/`k` next and previous group, `s` popup, `ctrl-b` to
   send `ctrl-b`; recognized under the kitty keyboard protocol too
-- Popups: any command can borrow the terminal and switch the client with
-  `rmx attach`; `fzf` by default, `$RMX_POPUP` to change it
+- Popups: `ctrl-b s` lends the terminal to `$RMX_POPUP`, which can switch
+  the client with `rmx attach`; there is none by default
 - `rmx-select`, a picker for `$RMX_POPUP` which starts on the current
   session and previews the screen of each
 - `rmx attach` inside a session switches the terminal the user typed it in,
@@ -32,7 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - When a session ends, its clients move on to the session of its group used
   last; they are done only with the last session of the group
 - A switch to a session which is gone, or cannot be started, leaves the
-  client where it was
+  client where it was: the terminal leaves a session only once the next one
+  is attached
+- Keys typed behind a switch, even in the same write, go to where the switch
+  lands
 - Several terminals can attach to one session: its size follows the one the
   user last typed, clicked or pasted in, and only that terminal answers the
   program's queries

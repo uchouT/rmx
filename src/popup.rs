@@ -2,9 +2,10 @@
 //! the user pick a session. The session the client is attached to does not
 //! take part and does not notice.
 //!
-//! A popup is any shell command. It asks the client to switch by writing
-//! `switch <target>` and a newline to the file descriptor named by
-//! `RMX_RESULT_FD`, which is all `rmx attach` does in a popup.
+//! A popup is the shell command in `RMX_POPUP`; rmx has none of its own. It
+//! asks the client to switch by writing `switch <target>` and a newline to
+//! the file descriptor named by `RMX_RESULT_FD`, which is all `rmx attach`
+//! does in a popup.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -20,15 +21,11 @@ use crate::tty::Tty;
 
 const RESULT_FD: &str = "RMX_RESULT_FD";
 
-/// Used unless `RMX_POPUP` names another command.
-const PICKER: &str = r#""$RMX" ls | fzf --reverse | cut -f1 | xargs -r "$RMX" attach"#;
-
-/// Runs the popup on the terminal and returns the session it asked for.
-pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {
+/// Runs `command` on the terminal and returns the session it asked for.
+pub fn run(tty: &mut Tty, command: &str, current: &Target) -> Result<Option<Target>> {
     let (mut result, request) = std::io::pipe()?;
     // The popup is to inherit its end.
     rustix::io::fcntl_setfd(&request, FdFlags::empty())?;
-    let command = std::env::var("RMX_POPUP").unwrap_or_else(|_| PICKER.to_owned());
 
     // The popup runs in the client's process group, like a pager started by
     // another program: what the user types, ctrl-c included, goes to both,
@@ -36,7 +33,7 @@ pub fn run(tty: &mut Tty, current: &Target) -> Result<Option<Target>> {
     tty.reset()?;
     tty.suspend()?;
     let status = Command::new("sh")
-        .args(["-c", &command])
+        .args(["-c", command])
         .env(RESULT_FD, request.as_raw_fd().to_string())
         .env("RMX", std::env::current_exe()?)
         .env("RMX_SESSION", current.to_string())

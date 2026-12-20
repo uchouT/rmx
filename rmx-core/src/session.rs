@@ -1,17 +1,16 @@
-//! A session's side: its terminal, and the connections whose current session
-//! it is.
+//! A session's side: its terminal, its session connections, and the requests
+//! about it.
 
 use std::collections::BTreeMap;
 
-use rmx_proto::client::{self, Format, Size};
-use rmx_proto::server::{self, Error, Exit};
+use rmx_proto::client::{ControlMessage, Format, SessionMessage, Size};
+use rmx_proto::daemon::{self, Error, Exit};
 use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
-use crate::terminal;
 use crate::{push, push_output};
 
-/// A client with more than this queued stops receiving output until it has
-/// caught up.
+/// A connection with more than this queued stops receiving output until it
+/// has caught up.
 const MAX_BACKLOG: usize = 4 << 20;
 /// Input beyond this is dropped while the session's process does not read.
 const MAX_INPUT: usize = 1 << 20;
@@ -28,41 +27,28 @@ pub trait Vt {
     fn history(&self, format: Format, scrollback: u32) -> Vec<u8>;
 }
 
-/// A connection a session was handed. Ids grow in the order connections
-/// arrive.
+/// A session connection. Ids grow in the order connections attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnId(pub usize);
 
-/// The terminal of a session and the connections to it: which of them are
-/// clients, which clients receive output, and whose terminal size the PTY
-/// follows.
-///
-/// A connection becomes a client by its first resume. Until then it may send
-/// input but is shown nothing and has no say in the size.
+/// The terminal of a session and its session connections: which of them
+/// receive output, and whose terminal size the PTY follows.
 pub struct Session<V> {
     group: String,
     id: u32,
     vt: V,
     /// The size of the PTY, and of `vt`.
     size: Size,
-    conns: BTreeMap<ConnId, Peer>,
+    conns: BTreeMap<ConnId, Conn>,
     leader: Option<ConnId>,
     next_id: usize,
     /// Input the PTY has not taken yet.
     input: Vec<u8>,
 }
 
-/// What a connection is to the session.
-#[derive(Default)]
-struct Peer {
-    /// `None` until its first resume.
-    client: Option<Client>,
-    /// It waits for the control thread's answer to its last packet, and is
-    /// not read meanwhile: answers come in the order of the questions.
-    asked: bool,
-}
-
-struct Client {
+/// A session connection, as the session sees it.
+struct Conn {
+    /// The size of its terminal.
     size: Size,
     flow: Flow,
 }
@@ -95,25 +81,12 @@ pub enum Step {
     /// The packet is dealt with, and [`input`](Session::input) has more for
     /// the PTY.
     Input,
-    /// The packet is dealt with, and made the connection a client: the
-    /// session counts as used from now.
-    Joined,
-    /// The packet asks for the session to end.
+    /// The packet asks for the session to end: hang up the PTY before `send`
+    /// goes out.
     Kill,
-    /// The packet is dealt with, and `send` is for connection `conn`, which
-    /// may be the one which sent it: packets encoded, to go out before those
-    /// of the outcome.
+    /// The packet is dealt with, and `send` is for session connection
+    /// `conn`: packets encoded, to go out before those of the outcome.
     Tell { conn: ConnId, send: Vec<u8> },
-    /// The packet is the control thread's to answer: pass it on as it is, to
-    /// [`Control::answer`](crate::Control::answer), then on to the next one.
-    /// The answer goes to the connection unchanged.
-    Ask,
-    /// Not now: leave the packet where it is, until the answer to the last
-    /// one is [`answered`](Session::answered).
-    Wait,
-    /// The packet opens another session: leave it where it is, and give the
-    /// connection back to the control thread. It has left this session.
-    Leave,
     /// Close the connection once `send` is out: where its next packet starts
     /// cannot be relied on.
     Close,
@@ -134,146 +107,144 @@ impl<V: Vt> Session<V> {
         }
     }
 
-    /// Takes in a connection, which is not a client yet. Returns its id and
-    /// its greeting: `Opened`, with the session's display name `name`.
-    pub fn join(&mut self, name: &str) -> (ConnId, Vec<u8>) {
+    /// Takes in a session connection whose terminal has `size`. Returns its
+    /// id, and its greeting: `Attached`, with the session's display name
+    /// `name`, then the screen.
+    pub fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome) {
         let id = ConnId(self.next_id);
         self.next_id += 1;
-        self.conns.insert(id, Peer::default());
+        let flow = Flow::Live;
+        self.conns.insert(id, Conn { size, flow });
+        self.leader.get_or_insert(id);
 
         let addr = SessionAddr {
             group: &self.group,
             id: self.id,
         };
-        let mut send = Vec::new();
-        push(&mut send, &server::Message::Opened { addr, name });
-        (id, send)
+        let mut attached = Vec::new();
+        push(
+            &mut attached,
+            &daemon::ControlMessage::Attached { addr, name },
+        );
+        let mut outcome = self.restore();
+        outcome.send.splice(..0, attached);
+        (id, outcome)
     }
 
-    /// Takes the next packet of connection `id`.
+    /// Takes the next packet of session connection `id`.
     pub fn process(&mut self, id: ConnId, packet: &[u8]) -> Outcome {
-        let Some(peer) = self.conns.get_mut(&id) else {
+        if !self.conns.contains_key(&id) {
             return Outcome::default();
-        };
-        if peer.asked {
-            return Outcome::step(Step::Wait);
         }
         let message = match rmx_proto::decode(packet) {
             Ok(message) => message,
             Err(e) => {
                 let mut send = Vec::new();
-                push(&mut send, &server::Message::Error(e.into()));
+                push(&mut send, &daemon::SessionMessage::Error(e.into()));
                 let (resize, then) = (None, Step::Close);
                 return Outcome { send, resize, then };
             }
         };
         match message {
-            // The control thread knows the other sessions.
-            client::Message::Open(_) => {
-                let resize = self.leave(id);
-                let (send, then) = (Vec::new(), Step::Leave);
-                Outcome { send, resize, then }
-            }
-            client::Message::List | client::Message::Rename { .. } => {
-                peer.asked = true;
-                Outcome::step(Step::Ask)
-            }
-            client::Message::Resume(size) => {
-                let joined = peer.client.is_none();
-                let flow = Flow::Live;
-                peer.client = Some(Client { size, flow });
-                // The first client leads.
-                self.leader.get_or_insert(id);
-                let mut outcome = self.restore();
-                if joined {
-                    outcome.then = Step::Joined;
-                }
-                outcome
-            }
-            client::Message::Pause => {
-                if let Some(client) = self.client(id) {
-                    client.flow = Flow::Paused;
-                }
-                Outcome::default()
-            }
-            client::Message::Input(bytes) => {
-                // Every client's terminal answers the queries of the session's
-                // process; only the leader's answers are passed on. A client
-                // the user does something in takes the lead.
+            SessionMessage::Input(bytes) => {
+                // The user does something in this terminal: it leads.
                 let mut resize = None;
-                if self.client(id).is_some() && self.leader != Some(id) {
-                    if !terminal::by_user(bytes) {
-                        return Outcome::default();
-                    }
+                if self.leader != Some(id) {
                     self.leader = Some(id);
                     resize = self.follow_leader();
                 }
-                if self.input.len() + bytes.len() <= MAX_INPUT {
-                    self.input.extend_from_slice(bytes);
-                }
+                self.write(bytes);
                 let (send, then) = (Vec::new(), Step::Input);
                 Outcome { send, resize, then }
             }
-            client::Message::Resize(size) => {
-                let resize = match self.client(id) {
-                    Some(client) => {
-                        client.size = size;
-                        self.follow_leader()
-                    }
-                    None => None,
-                };
+            SessionMessage::Report(bytes) => {
+                // Every terminal answers the queries of the session's
+                // process; only the leader's answers are passed on.
+                if self.leader != Some(id) {
+                    return Outcome::default();
+                }
+                self.write(bytes);
+                Outcome::step(Step::Input)
+            }
+            SessionMessage::Resize(size) => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.size = size;
+                }
+                let resize = self.follow_leader();
                 let (send, then) = (Vec::new(), Step::Next);
                 Outcome { send, resize, then }
             }
-            client::Message::Kill => Outcome::step(Step::Kill),
-            client::Message::History { format, scrollback } => {
-                let text = self.vt.history(format, scrollback);
-                let mut send = Vec::new();
-                for chunk in text.chunks(MAX_PAYLOAD) {
-                    push(&mut send, &server::Message::Text(chunk));
+            SessionMessage::Pause => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.flow = Flow::Paused;
                 }
-                push(&mut send, &server::Message::Ok);
-                let (resize, then) = (None, Step::Next);
-                Outcome { send, resize, then }
+                Outcome::default()
             }
-            client::Message::Switch(place) => {
-                let mut send = Vec::new();
-                let then = match self.leader {
-                    Some(leader) => {
-                        let mut go = Vec::new();
-                        push(&mut go, &server::Message::Go(place));
-                        push(&mut send, &server::Message::Ok);
-                        Step::Tell {
-                            conn: leader,
-                            send: go,
-                        }
-                    }
-                    None => {
-                        push(&mut send, &server::Message::Error(Error::NoClient));
-                        Step::Next
-                    }
-                };
-                let resize = None;
-                Outcome { send, resize, then }
+            SessionMessage::Resume(size) => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.size = size;
+                    conn.flow = Flow::Live;
+                }
+                self.restore()
             }
         }
     }
 
-    /// The control thread's answer to the last packet of `id` is in, and its
-    /// next packets are taken again.
-    pub fn answered(&mut self, id: ConnId) {
-        if let Some(peer) = self.conns.get_mut(&id) {
-            peer.asked = false;
-        }
+    /// Takes a request about this session, of a control connection which is
+    /// handed over for it and given back after.
+    pub fn request(&mut self, packet: &[u8]) -> Outcome {
+        let mut send = Vec::new();
+        let then = match rmx_proto::decode(packet) {
+            Ok(ControlMessage::Kill(_)) => {
+                push(&mut send, &daemon::ControlMessage::Ok);
+                Step::Kill
+            }
+            Ok(ControlMessage::Send { bytes, .. }) => {
+                self.write(bytes);
+                push(&mut send, &daemon::ControlMessage::Ok);
+                Step::Input
+            }
+            Ok(ControlMessage::History {
+                format, scrollback, ..
+            }) => {
+                let text = self.vt.history(format, scrollback);
+                for chunk in text.chunks(MAX_PAYLOAD) {
+                    push(&mut send, &daemon::ControlMessage::Text(chunk));
+                }
+                push(&mut send, &daemon::ControlMessage::Ok);
+                Step::Next
+            }
+            Ok(ControlMessage::Switch { place, .. }) => match self.leader {
+                Some(leader) => {
+                    let mut go = Vec::new();
+                    push(&mut go, &daemon::SessionMessage::Go(place));
+                    push(&mut send, &daemon::ControlMessage::Ok);
+                    Step::Tell {
+                        conn: leader,
+                        send: go,
+                    }
+                }
+                None => {
+                    push(&mut send, &daemon::ControlMessage::Error(Error::NoClient));
+                    Step::Next
+                }
+            },
+            // The control thread answers the others itself.
+            Ok(_) | Err(_) => {
+                push(&mut send, &daemon::ControlMessage::Error(Error::Invalid));
+                Step::Next
+            }
+        };
+        let resize = None;
+        Outcome { send, resize, then }
     }
 
-    /// The connection is gone. The oldest remaining client takes over from a
+    /// The connection is gone. The oldest remaining one takes over from a
     /// leader which leaves; returns the size the PTY then has to be given.
     pub fn leave(&mut self, id: ConnId) -> Option<Size> {
         self.conns.remove(&id);
         if self.leader == Some(id) {
-            let mut clients = self.conns.iter().filter(|(_, peer)| peer.client.is_some());
-            self.leader = clients.next().map(|(&id, _)| id);
+            self.leader = self.conns.keys().next().copied();
         }
         self.follow_leader()
     }
@@ -291,21 +262,22 @@ impl<V: Vt> Session<V> {
 
     /// Whether the connection is sent output as it is produced.
     pub fn is_live(&self, id: ConnId) -> bool {
-        let client = self.conns.get(&id).and_then(|peer| peer.client.as_ref());
-        client.is_some_and(|client| client.flow == Flow::Live)
+        self.conns
+            .get(&id)
+            .is_some_and(|conn| conn.flow == Flow::Live)
     }
 
-    /// Bytes are still queued for connection `id` after a write. A client
-    /// with too many stops receiving output; one which got everything after
-    /// that is sent the screen it missed.
+    /// Bytes are still queued for connection `id` after a write. A
+    /// connection with too many stops receiving output; one which got
+    /// everything after that is sent the screen it missed.
     pub fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome {
-        let Some(client) = self.client(id) else {
+        let Some(conn) = self.conns.get_mut(&id) else {
             return Outcome::default();
         };
-        match client.flow {
-            Flow::Live if backlog > MAX_BACKLOG => client.flow = Flow::Lagging,
+        match conn.flow {
+            Flow::Live if backlog > MAX_BACKLOG => conn.flow = Flow::Lagging,
             Flow::Lagging if backlog == 0 => {
-                client.flow = Flow::Live;
+                conn.flow = Flow::Live;
                 return self.restore();
             }
             _ => {}
@@ -324,15 +296,19 @@ impl<V: Vt> Session<V> {
         self.input.drain(..n.min(self.input.len()));
     }
 
-    /// The session's process has exited: what every connection is told.
+    /// The session's process has exited: what every connection is told
+    /// before it is closed.
     pub fn exited(&self, exit: Exit) -> Vec<u8> {
         let mut send = Vec::new();
-        push(&mut send, &server::Message::Exited(exit));
+        push(&mut send, &daemon::SessionMessage::Exited(exit));
         send
     }
 
-    fn client(&mut self, id: ConnId) -> Option<&mut Client> {
-        self.conns.get_mut(&id)?.client.as_mut()
+    /// Queues bytes for the PTY.
+    fn write(&mut self, bytes: &[u8]) {
+        if self.input.len() + bytes.len() <= MAX_INPUT {
+            self.input.extend_from_slice(bytes);
+        }
     }
 
     /// The screen, after giving the PTY the size the screen is taken at.
@@ -345,7 +321,7 @@ impl<V: Vt> Session<V> {
     }
 
     fn follow_leader(&mut self) -> Option<Size> {
-        let size = self.client(self.leader?)?.size;
+        let size = self.conns.get(&self.leader?)?.size;
         (size != self.size).then(|| {
             self.size = size;
             self.vt.resize(size);

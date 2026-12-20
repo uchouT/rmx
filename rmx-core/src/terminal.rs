@@ -47,16 +47,6 @@ impl Input {
     }
 }
 
-/// Whether `bytes` holds anything the user did.
-pub fn by_user(mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        if Input::take(&mut bytes).0 != Input::Report {
-            return true;
-        }
-    }
-    false
-}
-
 /// A control sequence, from what follows `ESC [`.
 fn csi(rest: &[u8]) -> (Input, usize) {
     let params = rest.iter().take_while(|b| matches!(b, 0x30..=0x3f)).count();

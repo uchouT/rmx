@@ -8,7 +8,7 @@
 |---|---|---|
 | session | 被持久化的 PTY 及其进程（DESIGN.md 中的"窗口"） | `Session`、`SessionAddr` |
 | group | 同名 session 的集合 | `Control` 的第一层键 |
-| 连接 | 交给 session 的一条连接；attach 之后才是 client | `ConnId` |
+| 连接 | 到 `rmx.sock` 的一条连接：control 连接，或 `Attach` 之后的 session 连接 | `Conn`；session 里是 `ConnId` |
 | popup | 临时借用 tty 的程序 | `popup.rs` |
 
 ## Crate
@@ -37,62 +37,58 @@ xtask/        cargo xtask：ci、doctor
 
 ```rust
 impl Control {
-    fn process<'a>(&'a mut self, packet: &'a [u8]) -> Outcome<'a>;
-    fn answer(&mut self, packet: &[u8]) -> Vec<u8>;                // session 转来的问题
-    fn used(&mut self, addr: SessionAddr);                         // 有连接成了 client
+    fn process<'a>(&'a mut self, packet: &'a [u8]) -> Outcome<'a>;   // control 连接的请求
     fn exited(&mut self, addr: SessionAddr);
-}   // Step::{Next, Open { addr, name, start: Option<Start> }, Close}
+}   // Step::{Next, Visit { addr }, Attach { addr, name, size, start: Option<Start> }, Close}
 
 impl<V: Vt> Session<V> {
-    fn process(&mut self, id: ConnId, packet: &[u8]) -> Outcome;
-    fn join(&mut self, name: &str) -> (ConnId, Vec<u8>);           // 接收一条连接；Opened
-    fn answered(&mut self, id: ConnId);                            // 控制线程的回答到了
-    fn leave(&mut self, id: ConnId) -> Option<Size>;               // 连接断了；leader 交接导致的 resize
-    fn output(&mut self, bytes: &[u8]) -> Vec<u8>;                 // 喂 VT；给每个 is_live 连接的包
-    fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome;  // 积压过多则 lagging，清空则补快照
-    fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);      // 发往 PTY 的输入
+    fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome); // 接收 session 连接：Attached，然后画面
+    fn process(&mut self, id: ConnId, packet: &[u8]) -> Outcome;     // session 连接的终端包
+    fn request(&mut self, packet: &[u8]) -> Outcome;                 // 来访的 control 连接的请求
+    fn leave(&mut self, id: ConnId) -> Option<Size>;                 // 连接断了；leader 交接导致的 resize
+    fn output(&mut self, bytes: &[u8]) -> Vec<u8>;                   // 喂 VT；给每个流动的连接的包
+    fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome;    // 积压过多则 lagging，清空则补画面
+    fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);        // 发往 PTY 的输入
     fn exited(&self, exit: Exit) -> Vec<u8>;
-}   // Outcome 另有 resize；Step::{Next, Input, Joined, Kill, Tell { conn, send }, Ask, Wait, Leave, Close}
+}   // Outcome 另有 resize；Step::{Next, Input, Kill, Tell { conn, send }, Close}
 
 impl Client {
-    fn process<'a>(&mut self, packet: &'a [u8]) -> Outcome<'a>;
-    fn open(&mut self, place: Place, dir: &str) -> Vec<u8>;
-    fn step(&mut self, to: Move) -> Vec<u8>;                       // 相邻的 session 或组，或新建
-    fn input(&mut self, bytes: &[u8]) -> Vec<u8>;
-    fn resize / pause / resume -> Vec<u8>;
-}   // Step::{Next, Show(bytes), Opened, Exited, Failed, Invalid}
+    fn process<'a>(&mut self, link: Link, packet: &'a [u8]) -> Outcome<'a>;
+    fn hung_up(&mut self, link: Link) -> Outcome<'static>;           // 连接断了，或连不上
+    fn attach(&mut self, place: Place, dir: Option<&str>) -> Option<Vec<u8>>;
+    fn step(&mut self, to: Move) -> Option<Vec<u8>>;                 // 相邻的 session 或组，或新建
+    fn input / resize / pause / resume -> Vec<u8>;
+}   // Link::{Session, Pending}；Step::{Next, Show(bytes), Connect, Attached, Abandon, Exited, Failed, Lost, Invalid}
 ```
 
-IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交给 `process`，执行 `then`，`skip`，把 `send` 排进 `Conn`。`Step::Wait` 与 `Step::Leave` 不 `skip`：包留在原处，等回答到了再读，或随连接交还控制线程。
+IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交给 `process`，执行 `then`，`skip`，把 `send` 排进 `Conn`。`Step::Visit` 不 `skip`：包留在原处，随连接交给 session，由 `Session::request` 读。
 
-`Control` 只按地址记账，不持有 session 线程的句柄：句柄由 daemon 按地址自己存放。启动不是 `process` 中途等待的结果，而是它返回的决定：要启动的 session 在同一次调用里就已加入注册表，`Step::Open` 带上 `start`，daemon 先启动线程、存下句柄，再交出连接。下一个 `Open` 因此一定能找到它，查找与启动仍是一步。启动失败与其他结束没有区别：线程起不来时 daemon 回 `Error(Spawn)`，`Exited` 照常到来，`exited` 把它从注册表里去掉。group 不单独存储：它就是带同一组名的 session 集合，新 ID 是组内最大 ID 加一。
+`Control` 只按地址记账，不持有 session 线程的句柄：句柄由 daemon 按地址自己存放。启动不是 `process` 中途等待的结果，而是它返回的决定：要启动的 session 在同一次调用里就已加入注册表，`Step::Attach` 带上 `start`，daemon 当场 spawn 进程、起线程、存下句柄，再交出连接。下一个 `Attach` 因此一定能找到它，查找与启动仍是一步。spawn 在控制线程里做，所以 `Directory::Of` 就地用那个 session 的 pid 读出工作目录，spawn 失败也当场回 `Error(Spawn)` 并 `exited`。group 不单独存储：它就是带同一组名的 session 集合，新 ID 是组内最大 ID 加一。"最近使用"是 attach 的时刻，由 `Control` 的计数器记下：只为查看、发送或结束一个 session 而来访，不改变 `rmx attach <group>` 会去哪里。
 
-`Client` 在等 `Sessions` 期间先攒住用户敲的字节，知道去哪之后跟在 `Open` 后面发出；新建与 popup 选中的切换不需要等，`Open` 之后的 `Input` 本来就会被 daemon 交给新 session。等待期间 client 照常读键盘与信号，只有 popup 会阻塞它。前缀键（`src/prefix.rs`）留在二进制里：`Client` 只知道"切到下一个 session"，不知道是哪个键。终端发来的字节哪些是按键、哪些是终端自己发的报告，由 `rmx_core::terminal` 分辨，前缀键与 session 的 leader 规则共用它。
+**连接的归属**：一条连接要么在控制线程的表里，要么在某一个 session 线程的表里。两种连接在类型上就分开了：control 连接的包是 `client::ControlMessage`，只交给 `Control::process` 或 `Session::request`；session 连接的包是 `client::SessionMessage`，只交给 `Session::process`。
+
+| 请求 | 控制线程 | session 线程 |
+|---|---|---|
+| `List`、`Rename` | 直接回答 | — |
+| `Kill`、`Send`、`History`、`Switch` | 查到 session 在，就把连接连同未读的请求交过去（`Command::Visit`） | `request` 回答，然后把连接还回去（`Event::Returned`）。`Kill` 先挂断再回 `Ok`；`Switch` 给 leader 写 `Go`（`Step::Tell`），没有 leader 则回 `Error(NoClient)` |
+| `Attach` | 找到或启动 session，把连接永久交过去（`Command::Attach`） | `join` 回 `Attached` 和画面，然后读连接缓冲里已经跟在 `Attach` 后面的包 |
+
+来访一次走两跳，约几微秒；热路径（`Input`、`Output`）不跨线程。session 线程只在事情发生时通知控制线程，线程间的消息因此只有：控制 → session 的 `Command::{Attach, Visit}`，session → 控制的 `Event::{Returned, Exited}`。
+
+session 结束时，它先发 `Event::Exited`，再给名下的连接发 `Exited`、关闭它们；控制线程每轮先处理 session 的通知，再处理连接。于是收到 `Exited` 的 client 紧接着发来的 `Attach(Last)` 不会再找到这个 session。此后 session 线程继续回答已经交来的来访与 attach（`Error(NoSession)`，并还回连接），直到控制线程丢掉它的 mailbox。最后一个 session 结束时，控制线程等它们把 `Exited` 送完再退出。
+
+**切换**总由 client 自己做，daemon 从不替 client 换 session。`Client` 有两条连接：`Link::Session` 是终端所在的 session 连接，`Link::Pending` 是正在 attach 的新连接（先建后拆）：
+- `h`/`l`/`j`/`k` 先在新连接上 `List`，算出相邻的 session（换组用 `Place::Last`），再在同一条连接上 `Attach`；`c` 直接 `Attach(New, Of(当前))`。读到 `Attached` 就是 `Step::Attached`：新连接成为 session 连接，关闭旧的，重置终端。读到 `Error`，或无处可去，就是 `Step::Abandon`：关掉新连接，终端留在原处，暂停过的输出恢复。
+- 切换期间用户敲的字节先攒在 `Client` 里，切换落定后发往终端最终所在的 session；终端自己发的报告是在回答旧 session 的查询，照常立即发给它。同一时刻只有一次切换，第二次被忽略。
+- session 结束后，`Client` 收到 `Exited` 就 `Attach(Last group)`，落到组内上次用过的 session；组已经空了，回答是 `Error(NoGroup)`，这时才以 `Step::Exited` 结束。"组内还有没有"由控制线程在同一步里判断。
+- session 里的 `rmx attach X` 不嵌套：它在一条 control 连接上发 `Switch($RMX_SESSION, X)`；session 线程把 `Go(X)` 写给 leader，leader 的 `Client` 像按了 `c` 一样先建后拆地去 X。敲下这条命令的终端就是 leader，所以动的正是它。X 不在时，leader 的新连接得到 `Error`，它留在原处。
+- popup 不用 `Switch`：它借走终端，选中的结果经 `RMX_RESULT_FD` 交回 client，由 client 自己 `attach`。
+
+前缀键（`src/prefix.rs`）留在二进制里：`Client` 只知道"切到下一个 session"，不知道是哪个键。终端发来的字节哪些是按键、哪些是终端自己发的报告，由 `rmx_core::terminal` 分辨，前缀键、`Input`/`Report` 的拆分与切换期间的暂存共用它。
 
 `Conn<S>` 是字节流上的包：两段缓冲，`fill` 读一次、`flush` 写到空或 `WouldBlock`，`raw`/`skip` 取包，`send`/`send_raw` 排包。状态机不认识它。
 
-**连接的归属**：一条连接要么在控制线程的表里（没有当前 session），要么在某一个 session 线程的表里，没有第三种状态。两个线程的包分别交给 `Control::process` 与 `Session::process`：
-
-| 包 | 连接在控制线程 | 连接在 session 线程 |
-|---|---|---|
-| `Open` | 在注册表里找到或启动 session，把连接交给它；失败则回 `Error` | 让连接离开本 session，连同未消费的 `Open` 还给控制线程 |
-| `List`、`Rename` | 直接回答 | 把包的字节转给控制线程，暂停读这条连接；收到回答的字节后写回连接，继续读。连接不动 |
-| `Resume` `Pause` `Input` `Resize` `Kill` | 丢弃 | 就地处理 |
-| `History` | 回 `Error(NoSession)` | 就地回答：`Vt::history` 一次取出，切成 `Text`，最后 `Ok`。连接不因此成为 client |
-| `Switch` | 回 `Error(NoSession)` | 就地处理：给 leader 的连接写一个 `Go`（`Step::Tell`），回 `Ok`；没有 client 则回 `Error(NoClient)` |
-
-session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面的包。session 结束时，它给名下的连接发 `Exited`，再把它们放进 `Event::Exited` 一起还给控制线程：控制线程先把 session 从注册表里去掉，再接收连接，所以这些连接接下来的 `Open(Last)` 不会再找到它。
-
-切换总由 client 自己发 `Open`，daemon 从不替 client 换 session：
-- session 结束后，`Client` 收到 `Exited` 就发 `Open(Last group)`，落到组内上次用过的 session；组已经空了，回答是 `Error(NoGroup)`，这时才以 `Step::Exited` 结束。"组内还有没有"由控制线程在同一步里判断，不先 `List` 再决定。
-- session 里的 `rmx attach X` 不嵌套：它在自己的连接上 `Open` 当前 session（`$RMX_SESSION`），再发 `Switch(X)`；session 线程把 `Go(X)` 写给 leader，leader 的 `Client` 像 popup 选中一样 `Open(X)`。敲下这条命令的终端就是 leader，所以动的正是它。X 不在时，leader 去而复返，见下一条。
-- 切换失败（目标不存在，或起不来）时，`Client` 回到原来的 session，不显示任何东西：popup、`h`/`l`、`Go` 走的都是这一条。原来的 session 也不在了，才以 `Step::Failed` 结束。失败该怎么收场记在 `Client` 里（回去、结束、或以那次退出结束），每次 `Open` 的回答按顺序到达，所以只看最后一次。
-
-线程间的消息因此只有：控制 → session 的 `Command::{Open, Answer}`，session → 控制的 `Event::{Returned, Ask, Used, Exited}`。热路径（`Input`、`Output`）不产生任何一条。控制线程回答转来的问题用 `Control::answer`，它只认 `List`、`Rename`。
-
-控制线程从不等 session，也不保存 session 线程里的状态：session 只在事情发生时通知它（`Used`、`Exited`），通知与转来的问题走同一条通道，按发生的顺序到达。"使用"指一条连接成为 client（`Step::Joined`），而不是 `Open`：只为查看或结束一个 session 而打开它，不改变 `rmx attach <group>` 会去哪里。
-
-**慢 client**：积压超过 4 MiB 的 client 进入 lagging，不再收到输出；积压清空后补一份快照。与 Pause 之后再 Resume 是同一个机制，所以缓冲有界，而慢的 client 既不拖慢 PTY，也不会被断开。
+**慢 client**：积压超过 4 MiB 的连接进入 lagging，不再收到输出；积压清空后补一份画面。与 `Pause` 之后再 `Resume` 是同一个机制，所以缓冲有界，而慢的 client 既不拖慢 PTY，也不会被断开。
 
 ## 线程与事件循环
 
@@ -100,10 +96,10 @@ session 线程回 `Opened`，然后读连接缓冲里已经跟在 `Open` 后面�
 
 | 组件 | 模型 | 关注的事件源 |
 |---|---|---|
-| session 线程 ×N | mio 循环 | 启动时 openpty + spawn；之后 master、子进程的退出通知（Linux 上是 pidfd，macOS 上是 kqueue；均为 `SourceFd`）、client 连接、`Waker` |
-| 控制线程 | mio 循环 | `rmx.sock`、不属于任何 session 的连接、`Waker`、SIGTERM/SIGINT（`signal-hook-mio`） |
-| client | 单线程 mio 循环 | stdin、socket、信号（`signal-hook-mio`）；stdout 阻塞写；只在 popup 期间阻塞 |
-| CLI 命令 | 阻塞 | 一次写出、读一个回复，然后自己关闭连接（`kill` 是 `Open` 加 `Kill`；`send` 是 `Open` 加 `Input`；`history` 是 `Open` 加 `History`，读到 `Ok` 为止） |
+| session 线程 ×N | mio 循环 | master、子进程的退出通知（Linux 上是 pidfd，macOS 上是 kqueue；均为 `SourceFd`）、client 连接、`Waker` |
+| 控制线程 | mio 循环 | `rmx.sock`、control 连接、`Waker`、SIGTERM/SIGINT（`signal-hook-mio`）；openpty 与 spawn 也在这里 |
+| client | 单线程 mio 循环 | stdin、session 连接与正在 attach 的连接、信号（`signal-hook-mio`）；stdout 阻塞写；只在 popup 期间阻塞 |
+| CLI 命令 | 阻塞 | 一条 control 连接，写出带地址的请求、按序读回答，然后自己关闭连接（`history` 读 `Text` 直到 `Ok`；`send` 按包长上限拆成多个 `Send`） |
 
 线程间通信：每个线程有一个 `Mailbox`，即 `std::sync::mpsc` 通道加上它 `Poll` 的 `mio::Waker`，`post` 先发送再唤醒；`UnixStream` 随消息 move。
 
@@ -147,7 +143,7 @@ mio 循环的规则：
 
 - 库用 `thiserror`（`rmx-proto`）或直接返回 `io::Result`（`rmx-daemon`）；`anyhow` 只在二进制里。
 - 外部输入（client、PTY）不得触发 panic：解码失败是 `DecodeError`，client 侧的协议错误以 detach 处理。
-- session 线程无论如何结束（包括 panic），都由 `Ended` 的 `Drop` 通知控制线程，其他 session 不受影响。
+- session 线程无论如何结束（包括 panic），都由 `Ended` 通知控制线程，至迟在它 `Drop` 时，其他 session 不受影响。
 
 ## 依赖
 
@@ -161,14 +157,14 @@ mio 循环的规则：
 
 | 类型 | 对象 |
 |---|---|
-| 单元 | `rmx-core`：三个状态机，喂包、看 `Outcome`；`src/prefix.rs`：前缀键；`rmx-proto`：编解码往返 |
+| 单元 | `rmx-core`：三个状态机，喂包、看 `Outcome`（含切换期间的暂存）；`src/prefix.rs`：前缀键；`rmx-proto`：编解码往返 |
 | 往返 | VT 快照：序列化后喂给第二个终端，再次快照，结果一致 |
-| 集成 | 临时 `XDG_RUNTIME_DIR` 下的真实 daemon 与 PTY：attach、切换、popup、kill |
+| 集成 | 临时 `XDG_RUNTIME_DIR` 下的真实 daemon 与 PTY：attach、切换、popup、kill；直接说协议的脚本 |
 
 CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test），GitHub Actions 在 Linux 与 macOS 上各跑一遍（`.github/workflows/ci.yml`）。推送 `v*` tag 即发布（`release.yml`）：按 `CHANGELOG.md` 中该版本的一节建 release，附上 Linux（musl，静态）与 macOS 的 x86_64、aarch64 二进制。带后缀的 tag（如 `v0.1.0-rc.1`）是给人试用的预发布，可以没有 changelog 条目。
 
 ## v1 范围
 
-- **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（单向通道）、`attach`/`ls`/`kill`/`rename`/`history`；session 结束后落到组内的另一个 session，session 与 popup 里的 `attach` 切换终端。
+- **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（`$RMX_POPUP`，单向通道，rmx 不带默认的）、`attach`/`ls`/`kill`/`rename`/`history`/`send`；session 结束后落到组内的另一个 session，session 与 popup 里的 `attach` 切换终端。
 - **暂不实现**：热升级与状态导出/导入、fd store、systemd socket activation、`events` 流、`--wait`、popup 回复通道、前缀键配置、macOS、模糊测试与基准。
 - **已知不足**：被拆在两次 read 之间的 kitty 前缀序列不会被识别。

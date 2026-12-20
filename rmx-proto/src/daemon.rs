@@ -2,47 +2,54 @@
 
 use alloc::vec::Vec;
 
-use crate::client::Place;
 use crate::cursor::str_size;
-use crate::{DecodeError, Packet, Reader, SessionAddr, Writer};
+use crate::{DecodeError, Packet, Place, Reader, SessionAddr, Writer};
 
-const OPENED: u8 = 0x81;
+const ATTACHED: u8 = 0x81;
 const SESSIONS: u8 = 0x82;
 const OK: u8 = 0x83;
 const ERROR: u8 = 0x84;
 const TEXT: u8 = 0x85;
-const OUTPUT: u8 = 0x90;
-const EXITED: u8 = 0x91;
-const GO: u8 = 0x92;
 
+const OUTPUT: u8 = 0x90;
+const EXITED: u8 = 0xA0;
+const GO: u8 = 0xA1;
+
+/// An answer, on a control connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Message<'a> {
-    /// The answer to an open: this session is the current one now. `name` is
-    /// its display name.
-    Opened {
+pub enum ControlMessage<'a> {
+    /// The answer to an attach: the connection is a session connection of
+    /// this session now. `name` is its display name.
+    Attached {
         addr: SessionAddr<'a>,
         name: &'a str,
     },
     /// The answer to a list.
     Sessions(Vec<SessionInfo<'a>>),
-    /// The answer to a rename or a switch, and the end of the answer to a
-    /// history.
+    /// The answer to a rename, a kill, a send or a switch, and the end of the
+    /// answer to a history.
     Ok,
-    /// The answer to an open, a rename, a history or a switch which did not
-    /// work, or to a packet the daemon could not make sense of.
+    /// The answer to a request which did not work, or to a packet the daemon
+    /// could not make sense of.
     Error(Error),
     /// Part of the answer to a history.
     Text(&'a [u8]),
+}
 
-    // The rest comes from the current session.
-    /// Bytes for the client's terminal: the screen after a resume, then the
-    /// session's output as it is produced.
+/// The session's output and events, on a session connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionMessage<'a> {
+    /// Bytes for the client's terminal: the screen after an attach or a
+    /// resume, then the session's output as it is produced.
     Output(&'a [u8]),
-    /// The session's process is gone, and the session with it.
+    /// The session's process is gone, and the session with it. The daemon
+    /// closes the connection next.
     Exited(Exit),
-    /// Asks the client to open the session at the place: someone switched
-    /// it.
+    /// Asks the client to attach to the place: someone switched it.
     Go(Place<'a>),
+    /// The daemon could not make sense of a packet, and closes the connection
+    /// next.
+    Error(Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +66,11 @@ pub enum Error {
     NoGroup,
     #[error("no such session")]
     NoSession,
-    #[error("the daemon could not parse the request")]
+    #[error("the daemon could not parse the packet")]
     Invalid,
     #[error("starting the session failed (errno {errno})")]
     Spawn { errno: i32 },
-    #[error("the daemon does not know packet type {packet_type:#04x}")]
+    #[error("packet type {packet_type:#04x} is unknown, or not for this connection")]
     Unsupported { packet_type: u8 },
     #[error("no terminal is attached to the session")]
     NoClient,
@@ -86,35 +93,30 @@ pub enum Exit {
     Signal(i32),
 }
 
-impl<'a> Packet<'a> for Message<'a> {
+impl<'a> Packet<'a> for ControlMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
-            Self::Opened { .. } => OPENED,
+            Self::Attached { .. } => ATTACHED,
             Self::Sessions(_) => SESSIONS,
             Self::Ok => OK,
             Self::Error(_) => ERROR,
             Self::Text(_) => TEXT,
-            Self::Output(_) => OUTPUT,
-            Self::Exited(_) => EXITED,
-            Self::Go(_) => GO,
         }
     }
 
     fn payload_size(&self) -> usize {
         match self {
-            Self::Opened { addr, name } => addr.size() + str_size(name),
+            Self::Attached { addr, name } => addr.size() + str_size(name),
             Self::Sessions(sessions) => 4 + sessions.iter().map(SessionInfo::size).sum::<usize>(),
             Self::Ok => 0,
             Self::Error(_) => Error::SIZE,
-            Self::Text(bytes) | Self::Output(bytes) => bytes.len(),
-            Self::Exited(_) => Exit::SIZE,
-            Self::Go(place) => place.size(),
+            Self::Text(bytes) => bytes.len(),
         }
     }
 
     fn write(&self, w: &mut Writer<'_>) {
         match self {
-            Self::Opened { addr, name } => {
+            Self::Attached { addr, name } => {
                 addr.write(w);
                 w.str(name);
             }
@@ -125,15 +127,13 @@ impl<'a> Packet<'a> for Message<'a> {
             }
             Self::Ok => {}
             Self::Error(error) => error.write(w),
-            Self::Text(bytes) | Self::Output(bytes) => w.bytes(bytes),
-            Self::Exited(exit) => exit.write(w),
-            Self::Go(place) => place.write(w),
+            Self::Text(bytes) => w.bytes(bytes),
         }
     }
 
     fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError> {
         Ok(match packet_type {
-            OPENED => Self::Opened {
+            ATTACHED => Self::Attached {
                 addr: SessionAddr::read(r)?,
                 name: r.str()?,
             },
@@ -146,9 +146,45 @@ impl<'a> Packet<'a> for Message<'a> {
             OK => Self::Ok,
             ERROR => Self::Error(Error::read(r)?),
             TEXT => Self::Text(r.rest()),
+            other => return Err(DecodeError::UnknownType(other)),
+        })
+    }
+}
+
+impl<'a> Packet<'a> for SessionMessage<'a> {
+    fn packet_type(&self) -> u8 {
+        match self {
+            Self::Output(_) => OUTPUT,
+            Self::Exited(_) => EXITED,
+            Self::Go(_) => GO,
+            Self::Error(_) => ERROR,
+        }
+    }
+
+    fn payload_size(&self) -> usize {
+        match self {
+            Self::Output(bytes) => bytes.len(),
+            Self::Exited(_) => Exit::SIZE,
+            Self::Go(place) => place.size(),
+            Self::Error(_) => Error::SIZE,
+        }
+    }
+
+    fn write(&self, w: &mut Writer<'_>) {
+        match self {
+            Self::Output(bytes) => w.bytes(bytes),
+            Self::Exited(exit) => exit.write(w),
+            Self::Go(place) => place.write(w),
+            Self::Error(error) => error.write(w),
+        }
+    }
+
+    fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(match packet_type {
             OUTPUT => Self::Output(r.rest()),
             EXITED => Self::Exited(Exit::read(r)?),
             GO => Self::Go(Place::read(r)?),
+            ERROR => Self::Error(Error::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
@@ -175,15 +211,23 @@ impl<'a> SessionInfo<'a> {
 impl Error {
     const SIZE: usize = 5;
 
+    const VERSION: u8 = 0;
+    const NO_GROUP: u8 = 1;
+    const NO_SESSION: u8 = 2;
+    const INVALID: u8 = 3;
+    const SPAWN: u8 = 4;
+    const UNSUPPORTED: u8 = 5;
+    const NO_CLIENT: u8 = 6;
+
     fn write(&self, w: &mut Writer<'_>) {
         let (code, detail) = match *self {
-            Self::Version => (0, 0),
-            Self::NoGroup => (1, 0),
-            Self::NoSession => (2, 0),
-            Self::Invalid => (3, 0),
-            Self::Spawn { errno } => (4, errno),
-            Self::Unsupported { packet_type } => (5, packet_type.into()),
-            Self::NoClient => (6, 0),
+            Self::Version => (Self::VERSION, 0),
+            Self::NoGroup => (Self::NO_GROUP, 0),
+            Self::NoSession => (Self::NO_SESSION, 0),
+            Self::Invalid => (Self::INVALID, 0),
+            Self::Spawn { errno } => (Self::SPAWN, errno),
+            Self::Unsupported { packet_type } => (Self::UNSUPPORTED, packet_type.into()),
+            Self::NoClient => (Self::NO_CLIENT, 0),
         };
         w.u8(code);
         w.i32(detail);
@@ -192,15 +236,15 @@ impl Error {
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let (code, detail) = (r.u8()?, r.i32()?);
         Ok(match code {
-            0 => Self::Version,
-            1 => Self::NoGroup,
-            2 => Self::NoSession,
-            3 => Self::Invalid,
-            4 => Self::Spawn { errno: detail },
-            5 => Self::Unsupported {
+            Self::VERSION => Self::Version,
+            Self::NO_GROUP => Self::NoGroup,
+            Self::NO_SESSION => Self::NoSession,
+            Self::INVALID => Self::Invalid,
+            Self::SPAWN => Self::Spawn { errno: detail },
+            Self::UNSUPPORTED => Self::Unsupported {
                 packet_type: detail as u8,
             },
-            6 => Self::NoClient,
+            Self::NO_CLIENT => Self::NoClient,
             _ => return Err(DecodeError::Malformed("unknown error code")),
         })
     }
@@ -209,10 +253,13 @@ impl Error {
 impl Exit {
     const SIZE: usize = 5;
 
+    const CODE: u8 = 0;
+    const SIGNAL: u8 = 1;
+
     fn write(&self, w: &mut Writer<'_>) {
         let (kind, value) = match *self {
-            Self::Code(code) => (0, code),
-            Self::Signal(signal) => (1, signal),
+            Self::Code(code) => (Self::CODE, code),
+            Self::Signal(signal) => (Self::SIGNAL, signal),
         };
         w.u8(kind);
         w.i32(value);
@@ -220,8 +267,8 @@ impl Exit {
 
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match (r.u8()?, r.i32()?) {
-            (0, code) => Ok(Self::Code(code)),
-            (1, signal) => Ok(Self::Signal(signal)),
+            (Self::CODE, code) => Ok(Self::Code(code)),
+            (Self::SIGNAL, signal) => Ok(Self::Signal(signal)),
             _ => Err(DecodeError::Malformed("unknown exit kind")),
         }
     }
