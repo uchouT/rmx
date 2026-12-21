@@ -61,11 +61,11 @@ const TRUNCATED: DecodeError = DecodeError::Malformed("truncated");
 
 /// Writes a packet into a buffer of exactly the packet's size.
 ///
-/// Writing past the end panics: it means a [`Packet::payload_size`] does not
-/// match its [`Packet::write`].
+/// Writing past the end panics: it means a [`Codec::payload_size`] does not
+/// match its [`Codec::write`].
 ///
-/// [`Packet::payload_size`]: crate::Packet::payload_size
-/// [`Packet::write`]: crate::Packet::write
+/// [`Codec::payload_size`]: crate::codec::Codec::payload_size
+/// [`Codec::write`]: crate::codec::Codec::write
 pub struct Writer<'a> {
     buf: &'a mut [u8],
 }

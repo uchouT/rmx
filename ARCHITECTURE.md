@@ -44,24 +44,27 @@ impl Control {
 impl<V: Vt> Session<V> {
     fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome); // 接收 session 连接：Attached，然后画面
     fn process(&mut self, id: ConnId, packet: &[u8]) -> Outcome;     // session 连接的终端包
-    fn request(&mut self, packet: &[u8]) -> Outcome;                 // 来访的 control 连接的请求
+    fn request(&mut self, packet: &[u8]) -> Answer;                  // 来访的 control 连接的请求
     fn leave(&mut self, id: ConnId) -> Option<Size>;                 // 连接断了；leader 交接导致的 resize
     fn output(&mut self, bytes: &[u8]) -> Vec<u8>;                   // 喂 VT；给每个流动的连接的包
     fn flushed(&mut self, id: ConnId, backlog: usize) -> Outcome;    // 积压过多则 lagging，清空则补画面
-    fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);        // 发往 PTY 的输入
+    fn input(&self) -> &[u8];  fn wrote(&mut self, n: usize);        // 发往 PTY 的输入；任何包都可能添加
     fn exited(&self, exit: Exit) -> Vec<u8>;
-}   // Outcome 另有 resize；Step::{Next, Input, Kill, Tell { conn, send }, Close}
+}   // Outcome { send, resize, close }；Answer { send, then: Step::{Next, Kill, Tell { conn, send }} }
 
 impl Client {
     fn process<'a>(&mut self, link: Link, packet: &'a [u8]) -> Outcome<'a>;
-    fn hung_up(&mut self, link: Link) -> Outcome<'static>;           // 连接断了，或连不上
-    fn attach(&mut self, place: Place, dir: Option<&str>) -> Option<Vec<u8>>;
+    fn hung_up(&mut self, link: Link) -> Step;                       // 连接断了，或连不上
+    fn attach(&mut self, place: Place, dir: Option<&str>) -> Option<Vec<u8>>; // 给新连接的包
     fn step(&mut self, to: Move) -> Option<Vec<u8>>;                 // 相邻的 session 或组，或新建
-    fn input / resize / pause / resume -> Vec<u8>;
-}   // Link::{Session, Pending}；Step::{Next, Show(bytes), Connect, Attached, Abandon, Exited, Failed, Lost, Invalid}
+    fn input / resize / pause / resume -> Vec<u8>;                   // 给 session 连接的包
+}   // Outcome { show, send, then }；Step::{Next, Connect(send), Attached, Abandon(send), End(End)}
+    // End::{Exited, Failed, Lost, Invalid}
 ```
 
-IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交给 `process`，执行 `then`，`skip`，把 `send` 排进 `Conn`。`Step::Visit` 不 `skip`：包留在原处，随连接交给 session，由 `Session::request` 读。
+`Outcome` 里的 `send` 总是发回包来的那条连接；发往别处的字节由 `Step` 自己带着（`Connect`、`Abandon`、`Tell`），去向因此写在类型里，不靠约定。每个入口只返回它真会产生的结果：session 连接的包至多让连接关闭，来访的请求才会挂断 PTY 或通知 leader；写给 PTY 的输入不需要单独的信号，IO 层每个包之后看一眼 `input()`。
+
+IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交给 `process`，`skip`，把 `send` 排进 `Conn`，执行 `then`。`Step::Visit` 不 `skip`：包留在原处，随连接交给 session，由 `Session::request` 读。
 
 `Control` 只按地址记账，不持有 session 线程的句柄：句柄由 daemon 按地址自己存放。启动不是 `process` 中途等待的结果，而是它返回的决定：要启动的 session 在同一次调用里就已加入注册表，`Step::Attach` 带上 `start`，daemon 当场 spawn 进程、起线程、存下句柄，再交出连接。下一个 `Attach` 因此一定能找到它，查找与启动仍是一步。spawn 在控制线程里做，所以 `Directory::Of` 就地用那个 session 的 pid 读出工作目录，spawn 失败也当场回 `Error(Spawn)` 并 `exited`。group 不单独存储：它就是带同一组名的 session 集合，新 ID 是组内最大 ID 加一。"最近使用"是 attach 的时刻，由 `Control` 的计数器记下：只为查看、发送或结束一个 session 而来访，不改变 `rmx attach <group>` 会去哪里。
 
@@ -78,9 +81,9 @@ IO 层的读循环因此都是同一个样子：`conn.raw()` 取一个包，交�
 session 结束时，它先发 `Event::Exited`，再给名下的连接发 `Exited`、关闭它们；控制线程每轮先处理 session 的通知，再处理连接。于是收到 `Exited` 的 client 紧接着发来的 `Attach(Last)` 不会再找到这个 session。此后 session 线程继续回答已经交来的来访与 attach（`Error(NoSession)`，并还回连接），直到控制线程丢掉它的 mailbox。最后一个 session 结束时，控制线程等它们把 `Exited` 送完再退出。
 
 **切换**总由 client 自己做，daemon 从不替 client 换 session。`Client` 有两条连接：`Link::Session` 是终端所在的 session 连接，`Link::Pending` 是正在 attach 的新连接（先建后拆）：
-- `h`/`l`/`j`/`k` 先在新连接上 `List`，算出相邻的 session（换组用 `Place::Last`），再在同一条连接上 `Attach`；`c` 直接 `Attach(New, Of(当前))`。读到 `Attached` 就是 `Step::Attached`：新连接成为 session 连接，关闭旧的，重置终端。读到 `Error`，或无处可去，就是 `Step::Abandon`：关掉新连接，终端留在原处，暂停过的输出恢复。
+- `h`/`l`/`j`/`k` 先在新连接上 `List`，算出相邻的 session（换组用 `Place::Last`），再在同一条连接上 `Attach`；`c` 直接 `Attach(New, Of(当前))`。读到 `Attached` 就是 `Step::Attached`：新连接成为 session 连接，关闭旧的，重置终端。读到 `Error`，或无处可去，就是 `Step::Abandon`：关掉新连接，终端留在原处，暂停过的输出恢复、暂存的输入发出。
 - 切换期间用户敲的字节先攒在 `Client` 里，切换落定后发往终端最终所在的 session；终端自己发的报告是在回答旧 session 的查询，照常立即发给它。同一时刻只有一次切换，第二次被忽略。
-- session 结束后，`Client` 收到 `Exited` 就 `Attach(Last group)`，落到组内上次用过的 session；组已经空了，回答是 `Error(NoGroup)`，这时才以 `Step::Exited` 结束。"组内还有没有"由控制线程在同一步里判断。
+- session 结束后，`Client` 收到 `Exited` 就 `Attach(Last group)`，落到组内上次用过的 session；组已经空了，回答是 `Error(NoGroup)`，这时才以 `End::Exited` 结束。"组内还有没有"由控制线程在同一步里判断。
 - session 里的 `rmx attach X` 不嵌套：它在一条 control 连接上发 `Switch($RMX_SESSION, X)`；session 线程把 `Go(X)` 写给 leader，leader 的 `Client` 像按了 `c` 一样先建后拆地去 X。敲下这条命令的终端就是 leader，所以动的正是它。X 不在时，leader 的新连接得到 `Error`，它留在原处。
 - popup 不用 `Switch`：它借走终端，选中的结果经 `RMX_RESULT_FD` 交回 client，由 client 自己 `attach`。
 

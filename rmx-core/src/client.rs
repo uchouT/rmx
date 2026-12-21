@@ -65,34 +65,38 @@ pub enum Move {
 
 /// What a packet of the daemon comes to.
 pub struct Outcome<'a> {
-    /// Packets for the connection the packet came from, encoded; for a new
-    /// one with [`Step::Connect`], and for the session connection with
-    /// [`Step::Abandon`].
+    /// Bytes for the terminal.
+    pub show: &'a [u8],
+    /// Packets for the connection the packet came from, encoded.
     pub send: Vec<u8>,
-    pub then: Step<'a>,
+    pub then: Step,
 }
 
-pub enum Step<'a> {
-    /// Nothing for the caller to do.
+/// What the caller does next, after `show` and `send`.
+pub enum Step {
     Next,
-    /// Write these bytes to the terminal.
-    Show(&'a [u8]),
-    /// Make a new connection, the pending one, and send `send` on it.
-    Connect,
+    /// Make a new connection, the pending one, and send these packets on it.
+    Connect(Vec<u8>),
     /// The pending connection is the session connection now, and the screen
     /// of its session follows: close the old one, and reset the terminal.
     Attached,
-    /// The pending connection came to nothing: close it. The terminal stays
-    /// where it is, and its output flows again if it was paused.
-    Abandon,
+    /// The pending connection came to nothing: close it, and send these
+    /// packets on the session connection. The terminal stays where it is.
+    Abandon(Vec<u8>),
+    /// Being attached is over.
+    End(End),
+}
+
+/// Why being attached is over.
+pub enum End {
     /// The current session ended, and there is no other to go to.
     Exited(Exit),
     /// The daemon refused to attach a terminal which is attached nowhere
-    /// yet, or hangs up on the client.
+    /// yet, or hung up on the client.
     Failed(daemon::Error),
     /// The daemon is gone.
     Lost,
-    /// The packet makes no sense here: close the connection.
+    /// The daemon sent a packet which makes no sense here.
     Invalid,
 }
 
@@ -124,9 +128,7 @@ impl Client {
         if self.pending.is_some() {
             return None;
         }
-        let mut send = Vec::new();
-        self.push_attach(&mut send, place, dir);
-        Some(send)
+        Some(self.move_to(place, dir))
     }
 
     /// Attaches the terminal to a session near the current one, through a
@@ -137,19 +139,18 @@ impl Client {
             return None;
         }
         let (group, _) = self.current.clone()?;
-        let mut send = Vec::new();
         if to == Move::NewSession {
-            self.push_attach(&mut send, Place::New(&group), None);
-        } else {
-            // Which session that is, only the daemon knows.
-            push(&mut send, &ControlMessage::List);
-            let (moving, size, typed) = (Some(to), self.size, Vec::new());
-            self.pending = Some(Pending {
-                moving,
-                size,
-                typed,
-            });
+            return Some(self.move_to(Place::New(&group), None));
         }
+        // Which session that is, only the daemon knows.
+        let mut send = Vec::new();
+        push(&mut send, &ControlMessage::List);
+        let (moving, size, typed) = (Some(to), self.size, Vec::new());
+        self.pending = Some(Pending {
+            moving,
+            size,
+            typed,
+        });
         Some(send)
     }
 
@@ -193,74 +194,76 @@ impl Client {
 
     /// Takes the next packet of the daemon, on connection `link`.
     pub fn process<'a>(&mut self, link: Link, packet: &'a [u8]) -> Outcome<'a> {
-        let decoded = match link {
-            Link::Session => rmx_proto::decode(packet).map(|message| self.session(message)),
-            Link::Pending => rmx_proto::decode(packet).map(|message| self.pending(message)),
+        let (mut show, mut send) = (&[][..], Vec::new());
+        let then = match link {
+            Link::Session => match rmx_proto::decode(packet) {
+                Ok(daemon::SessionMessage::Output(bytes)) => {
+                    show = bytes;
+                    Step::Next
+                }
+                Ok(daemon::SessionMessage::Exited(exit)) => self.exited(exit),
+                Ok(daemon::SessionMessage::Go(place)) => self.go(place),
+                Ok(daemon::SessionMessage::Error(error)) => Step::End(End::Failed(error)),
+                Err(_) => Step::End(End::Invalid),
+            },
+            Link::Pending => match rmx_proto::decode(packet) {
+                Ok(message) => self.pending(&mut send, message),
+                Err(_) => Step::End(End::Invalid),
+            },
         };
-        decoded.unwrap_or_else(|_| Outcome::step(Step::Invalid))
+        Outcome { show, send, then }
     }
 
     /// The daemon closed connection `link`, or a new connection could not be
     /// made.
-    pub fn hung_up(&mut self, link: Link) -> Outcome<'static> {
-        let mut send = Vec::new();
-        let then = match link {
+    pub fn hung_up(&mut self, link: Link) -> Step {
+        match link {
             // As it does after an exit.
             Link::Session if self.exit.is_some() => Step::Next,
-            Link::Session => Step::Lost,
-            Link::Pending => self.fell_through(&mut send, None),
-        };
-        Outcome { send, then }
+            Link::Session => Step::End(End::Lost),
+            Link::Pending => self.fell_through(None),
+        }
     }
 
-    fn session<'a>(&mut self, message: daemon::SessionMessage<'a>) -> Outcome<'a> {
-        let mut send = Vec::new();
-        let then = match message {
-            daemon::SessionMessage::Output(bytes) => Step::Show(bytes),
-            daemon::SessionMessage::Exited(exit) => {
-                self.exit = Some(exit);
-                match (self.pending.is_some(), self.current.clone()) {
-                    // Where the move leads decides.
-                    (true, _) | (false, None) => Step::Next,
-                    // On to the one of the group used last, if there is one.
-                    (false, Some((group, _))) => {
-                        self.push_attach(&mut send, Place::Last(&group), None);
-                        Step::Connect
-                    }
-                }
-            }
-            daemon::SessionMessage::Go(place) => {
-                let here = self.current().map(Place::Session);
-                if self.pending.is_some() || here == Some(place) {
-                    Step::Next
-                } else {
-                    self.push_attach(&mut send, place, None);
-                    Step::Connect
-                }
-            }
-            daemon::SessionMessage::Error(error) => Step::Failed(error),
-        };
-        Outcome { send, then }
+    /// The current session ended; its connection is closed next.
+    fn exited(&mut self, exit: Exit) -> Step {
+        self.exit = Some(exit);
+        match (self.pending.is_some(), self.current.clone()) {
+            // Where the move leads decides.
+            (true, _) | (false, None) => Step::Next,
+            // On to the one of the group used last, if there is one.
+            (false, Some((group, _))) => Step::Connect(self.move_to(Place::Last(&group), None)),
+        }
     }
 
-    fn pending<'a>(&mut self, message: daemon::ControlMessage<'_>) -> Outcome<'a> {
-        let mut send = Vec::new();
+    /// Someone switched the terminal to `place`.
+    fn go(&mut self, place: Place<'_>) -> Step {
+        let here = self.current().map(Place::Session);
+        if self.pending.is_some() || here == Some(place) {
+            Step::Next
+        } else {
+            Step::Connect(self.move_to(place, None))
+        }
+    }
+
+    /// Takes a packet of the pending connection; packets for it go to `send`.
+    fn pending(&mut self, send: &mut Vec<u8>, message: daemon::ControlMessage<'_>) -> Step {
         let Some(&Pending {
             moving, size: sent, ..
         }) = self.pending.as_ref()
         else {
-            return Outcome::step(Step::Invalid);
+            return Step::End(End::Invalid);
         };
-        let then = match message {
+        match message {
             daemon::ControlMessage::Sessions(sessions) => match moving {
                 Some(to) => match self.neighbor(&sessions, to) {
                     Some(place) => {
-                        self.push_attach(&mut send, place, None);
+                        self.push_attach(send, place, None);
                         Step::Next
                     }
-                    None => self.fell_through(&mut send, None),
+                    None => self.fell_through(None),
                 },
-                None => Step::Invalid,
+                None => Step::End(End::Invalid),
             },
             daemon::ControlMessage::Attached { addr, .. } if moving.is_none() => {
                 let typed = self.pending.take().map(|p| p.typed).unwrap_or_default();
@@ -269,34 +272,34 @@ impl Client {
                 self.paused = false;
                 // The terminal was resized while the attach was on its way.
                 if self.size != sent {
-                    push(&mut send, &SessionMessage::Resize(self.size));
+                    push(send, &SessionMessage::Resize(self.size));
                 }
-                push_typed(&mut send, &typed);
+                push_typed(send, &typed);
                 Step::Attached
             }
-            daemon::ControlMessage::Error(error) => self.fell_through(&mut send, Some(error)),
+            daemon::ControlMessage::Error(error) => self.fell_through(Some(error)),
             daemon::ControlMessage::Attached { .. }
             | daemon::ControlMessage::Ok
-            | daemon::ControlMessage::Text(_) => Step::Invalid,
-        };
-        Outcome { send, then }
+            | daemon::ControlMessage::Text(_) => Step::End(End::Invalid),
+        }
     }
 
     /// The pending connection came to nothing: the terminal stays where it
-    /// is, if anywhere. Packets to resume its output go to `send`.
-    fn fell_through(&mut self, send: &mut Vec<u8>, error: Option<daemon::Error>) -> Step<'static> {
+    /// is, if anywhere.
+    fn fell_through(&mut self, error: Option<daemon::Error>) -> Step {
         let typed = self.pending.take().map(|p| p.typed).unwrap_or_default();
         match (self.exit, &self.current, error) {
-            (Some(exit), _, _) => Step::Exited(exit),
+            (Some(exit), _, _) => Step::End(End::Exited(exit)),
             (None, Some(_), _) => {
+                let mut send = Vec::new();
                 if self.paused {
-                    send.extend(self.resume(self.size));
+                    send = self.resume(self.size);
                 }
-                push_typed(send, &typed);
-                Step::Abandon
+                push_typed(&mut send, &typed);
+                Step::Abandon(send)
             }
-            (None, None, Some(error)) => Step::Failed(error),
-            (None, None, None) => Step::Lost,
+            (None, None, Some(error)) => Step::End(End::Failed(error)),
+            (None, None, None) => Step::End(End::Lost),
         }
     }
 
@@ -338,6 +341,13 @@ impl Client {
         }
     }
 
+    /// Begins a move to `place`: returns what to send on the new connection.
+    fn move_to(&mut self, place: Place<'_>, dir: Option<&str>) -> Vec<u8> {
+        let mut send = Vec::new();
+        self.push_attach(&mut send, place, dir);
+        send
+    }
+
     /// Queues the attach of the pending connection. A session it starts
     /// starts in `dir`, or where the current session is.
     fn push_attach(&mut self, send: &mut Vec<u8>, place: Place<'_>, dir: Option<&str>) {
@@ -365,13 +375,6 @@ impl Client {
             size,
             typed,
         });
-    }
-}
-
-impl Outcome<'_> {
-    fn step(then: Step<'_>) -> Outcome<'_> {
-        let send = Vec::new();
-        Outcome { send, then }
     }
 }
 

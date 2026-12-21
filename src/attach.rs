@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
-use rmx_core::client::{Link, Move, Outcome, Step};
+use rmx_core::client::{End, Link, Move, Outcome, Step};
 use rmx_proto::client::ControlMessage;
-use rmx_proto::daemon::{self, Exit};
+use rmx_proto::daemon::Exit;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook_mio::v1_0::Signals;
 
@@ -60,14 +60,20 @@ pub fn run(target: Target) -> Result<()> {
         return switch(&current.parse()?, &target);
     }
     let mut attached = Attached::new(&target)?;
-    let end = attached.run();
+    let done = attached.run();
     let current = attached.client.current().map(Target::from);
     // Gives the terminal back before anything is printed on it.
     drop(attached);
 
     let shown = current.clone().unwrap_or_else(|| target.clone());
-    match end? {
-        End::Detached => println!("[detached from {shown}]"),
+    let end = match done? {
+        Done::Detached => {
+            println!("[detached from {shown}]");
+            return Ok(());
+        }
+        Done::Ended(end) => end,
+    };
+    match end {
         End::Exited(Exit::Code(0)) => println!("[{shown} exited]"),
         End::Exited(Exit::Code(code)) => println!("[{shown} exited with status {code}]"),
         End::Exited(Exit::Signal(signal)) => println!("[{shown} was killed by signal {signal}]"),
@@ -78,6 +84,8 @@ pub fn run(target: Target) -> Result<()> {
             };
             return Err(error).context(context);
         }
+        End::Lost => bail!("the daemon closed the connection"),
+        End::Invalid => bail!("the daemon sent a packet which makes no sense here"),
     }
     Ok(())
 }
@@ -89,22 +97,10 @@ fn switch(current: &Target, target: &Target) -> Result<()> {
     crate::request(&[ControlMessage::Switch { addr, place }])
 }
 
-/// How being attached ends.
-enum End {
+/// How being attached ends: by the user, or for the reason the client gives.
+enum Done {
     Detached,
-    /// The current session ended, and there was no other to go to.
-    Exited(Exit),
-    /// The daemon refused to attach the terminal, or hung up on it.
-    Failed(daemon::Error),
-}
-
-/// What is left to do after a packet, once its bytes are dropped.
-enum Then {
-    Next,
-    Connect,
-    Attached,
-    Abandon,
-    End(End),
+    Ended(End),
 }
 
 /// A terminal attached through one session connection at a time. Moving it
@@ -163,22 +159,22 @@ impl Attached {
         Ok(attached)
     }
 
-    fn run(&mut self) -> Result<End> {
-        let end = self.pass();
+    fn run(&mut self) -> Result<Done> {
+        let done = self.pass();
         self.tty.reset()?;
-        end
+        done
     }
 
     /// Passes bytes between the terminal and the daemon until being attached
     /// ends.
-    fn pass(&mut self) -> Result<End> {
+    fn pass(&mut self) -> Result<Done> {
         let mut events = Events::with_capacity(8);
         let mut typed = vec![0; 64 * 1024];
         let (mut more_session, mut more_pending) = (false, false);
         loop {
             if more_pending {
-                if let Received::End(end) = self.receive(Link::Pending)? {
-                    return Ok(end);
+                if let Received::Done(done) = self.receive(Link::Pending)? {
+                    return Ok(done);
                 }
                 more_pending = false;
                 // It may be the session connection now, with output behind
@@ -187,13 +183,13 @@ impl Attached {
             }
             if more_session {
                 match self.receive(Link::Session)? {
-                    Received::End(end) => return Ok(end),
+                    Received::Done(done) => return Ok(done),
                     Received::All => more_session = false,
                     Received::Some => {}
                 }
             }
-            if let Some(end) = self.flush()? {
-                return Ok(end);
+            if let Some(done) = self.flush()? {
+                return Ok(done);
             }
 
             match self
@@ -213,10 +209,10 @@ impl Attached {
                         // event which would not come.
                         let read = self.tty.read(&mut typed)?;
                         if read == 0 {
-                            return Ok(End::Detached);
+                            return Ok(Done::Detached);
                         }
-                        if let Some(end) = self.typed(&typed[..read])? {
-                            return Ok(end);
+                        if let Some(done) = self.typed(&typed[..read])? {
+                            return Ok(done);
                         }
                     }
                     SIGNALS => {
@@ -224,7 +220,7 @@ impl Attached {
                             match signal {
                                 SIGWINCH => self.resized()?,
                                 SIGINT | SIGQUIT => {}
-                                _ => return Ok(End::Detached),
+                                _ => return Ok(Done::Detached),
                             }
                         }
                     }
@@ -255,17 +251,14 @@ impl Attached {
                     Ok(None) => break,
                     Err(e) => return Err(e).context("reading from the daemon"),
                 };
-                let Outcome { send, then } = self.client.process(link, packet);
-                let then = match then {
-                    Step::Show(bytes) => {
-                        self.tty.write(bytes)?;
-                        Then::Next
-                    }
-                    step => then_of(step)?,
-                };
+                let Outcome { show, send, then } = self.client.process(link, packet);
+                if !show.is_empty() {
+                    self.tty.write(show)?;
+                }
                 conn.skip();
-                if let Some(end) = self.act(link, &send, then)? {
-                    return Ok(Received::End(end));
+                conn.send_raw(&send);
+                if let Some(done) = self.act(then)? {
+                    return Ok(Received::Done(done));
                 }
             }
             let Some(conn) = self.conn(link) else {
@@ -279,27 +272,22 @@ impl Attached {
                 Err(_) => {}
             }
             return match self.hung_up(link)? {
-                Some(end) => Ok(Received::End(end)),
+                Some(done) => Ok(Received::Done(done)),
                 None => Ok(Received::All),
             };
         }
         Ok(Received::Some)
     }
 
-    /// Carries out what a packet on `link`, or a hang-up, came to.
-    fn act(&mut self, link: Link, send: &[u8], then: Then) -> Result<Option<End>> {
+    /// Carries out what a packet, or a hang-up, came to.
+    fn act(&mut self, then: Step) -> Result<Option<Done>> {
         match then {
-            Then::Next => {
-                if let Some(conn) = self.conn(link) {
-                    conn.send_raw(send);
-                }
-            }
-            Then::Connect => return self.connect(send),
-            Then::Attached => {
-                let Some(mut conn) = self.pending.take() else {
+            Step::Next => {}
+            Step::Connect(send) => return self.connect(&send),
+            Step::Attached => {
+                let Some(conn) = self.pending.take() else {
                     return Ok(None);
                 };
-                conn.send_raw(send);
                 let fd = conn.stream().as_raw_fd();
                 self.poll
                     .registry()
@@ -308,19 +296,17 @@ impl Attached {
                 self.session = Some(conn);
                 self.tty.reset()?;
             }
-            Then::Abandon => {
+            Step::Abandon(send) => {
                 self.pending = None;
-                if let Some(session) = &mut self.session {
-                    session.send_raw(send);
-                }
+                self.queue(&send);
             }
-            Then::End(end) => return Ok(Some(end)),
+            Step::End(end) => return Ok(Some(Done::Ended(end))),
         }
         Ok(None)
     }
 
     /// Makes the pending connection, and sends `send` on it.
-    fn connect(&mut self, send: &[u8]) -> Result<Option<End>> {
+    fn connect(&mut self, send: &[u8]) -> Result<Option<Done>> {
         match crate::daemon::connect()? {
             Some(conn) => {
                 self.add_pending(conn, send)?;
@@ -342,22 +328,21 @@ impl Attached {
     }
 
     /// The daemon closed connection `link`, or it could not be made.
-    fn hung_up(&mut self, link: Link) -> Result<Option<End>> {
+    fn hung_up(&mut self, link: Link) -> Result<Option<Done>> {
         match link {
             Link::Session => self.session = None,
             Link::Pending => self.pending = None,
         }
-        let Outcome { send, then } = self.client.hung_up(link);
-        let then = then_of(then)?;
-        self.act(link, &send, then)
+        let then = self.client.hung_up(link);
+        self.act(then)
     }
 
     /// Writes what is queued on both connections.
-    fn flush(&mut self) -> Result<Option<End>> {
+    fn flush(&mut self) -> Result<Option<Done>> {
         for link in [Link::Session, Link::Pending] {
             let failed = self.conn(link).is_some_and(|conn| conn.flush().is_err());
-            if failed && let Some(end) = self.hung_up(link)? {
-                return Ok(Some(end));
+            if failed && let Some(done) = self.hung_up(link)? {
+                return Ok(Some(done));
             }
         }
         Ok(None)
@@ -371,7 +356,7 @@ impl Attached {
     }
 
     /// Takes what the user typed: input for the session, and commands.
-    fn typed(&mut self, mut typed: &[u8]) -> Result<Option<End>> {
+    fn typed(&mut self, mut typed: &[u8]) -> Result<Option<Done>> {
         while let Some(event) = self.prefix.next(&mut typed) {
             match event {
                 Event::Forward(bytes) => {
@@ -379,8 +364,8 @@ impl Attached {
                     self.queue(&send);
                 }
                 Event::Command(key) => {
-                    if let Some(end) = self.command(key)? {
-                        return Ok(Some(end));
+                    if let Some(done) = self.command(key)? {
+                        return Ok(Some(done));
                     }
                 }
             }
@@ -389,9 +374,9 @@ impl Attached {
     }
 
     /// The key pressed after the prefix.
-    fn command(&mut self, key: u8) -> Result<Option<End>> {
+    fn command(&mut self, key: u8) -> Result<Option<Done>> {
         let to = match key {
-            b'd' => return Ok(Some(End::Detached)),
+            b'd' => return Ok(Some(Done::Detached)),
             b's' => return self.popup(),
             b'c' => Move::NewSession,
             b'h' => Move::PreviousSession,
@@ -408,7 +393,7 @@ impl Attached {
 
     /// Lends the terminal to `$RMX_POPUP`, and attaches to the session it
     /// picks. Without one, the key does nothing.
-    fn popup(&mut self) -> Result<Option<End>> {
+    fn popup(&mut self) -> Result<Option<Done>> {
         let Ok(command) = std::env::var("RMX_POPUP") else {
             return Ok(None);
         };
@@ -417,8 +402,8 @@ impl Attached {
         };
         let send = self.client.pause();
         self.queue(&send);
-        if let Some(end) = self.flush()? {
-            return Ok(Some(end));
+        if let Some(done) = self.flush()? {
+            return Ok(Some(done));
         }
         let picked = popup::run(&mut self.tty, &command, &current)?;
         // Signals the popup was sent arrived here as well. Only a resize is
@@ -454,23 +439,8 @@ impl Attached {
     }
 }
 
-/// What is left of a step once the packet it came from is dropped.
-fn then_of(step: Step<'_>) -> Result<Then> {
-    Ok(match step {
-        // Written before.
-        Step::Next | Step::Show(_) => Then::Next,
-        Step::Connect => Then::Connect,
-        Step::Attached => Then::Attached,
-        Step::Abandon => Then::Abandon,
-        Step::Exited(exit) => Then::End(End::Exited(exit)),
-        Step::Failed(error) => Then::End(End::Failed(error)),
-        Step::Lost => bail!("the daemon closed the connection"),
-        Step::Invalid => bail!("the daemon sent a packet which makes no sense here"),
-    })
-}
-
 enum Received {
-    End(End),
+    Done(Done),
     /// Everything the daemon has sent so far.
     All,
     /// Not everything yet.

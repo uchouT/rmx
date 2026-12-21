@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::cursor::str_size;
-use crate::{DecodeError, Packet, Place, Reader, SessionAddr, Writer};
+use crate::{Codec, DecodeError, Packet, Place, Reader, SessionAddr, Writer};
 
 const ATTACHED: u8 = 0x81;
 const SESSIONS: u8 = 0x82;
@@ -93,7 +93,9 @@ pub enum Exit {
     Signal(i32),
 }
 
-impl<'a> Packet<'a> for ControlMessage<'a> {
+impl<'a> Packet<'a> for ControlMessage<'a> {}
+
+impl<'a> Codec<'a> for ControlMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
             Self::Attached { .. } => ATTACHED,
@@ -151,7 +153,9 @@ impl<'a> Packet<'a> for ControlMessage<'a> {
     }
 }
 
-impl<'a> Packet<'a> for SessionMessage<'a> {
+impl<'a> Packet<'a> for SessionMessage<'a> {}
+
+impl<'a> Codec<'a> for SessionMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
             Self::Output(_) => OUTPUT,

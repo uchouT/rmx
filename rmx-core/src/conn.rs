@@ -5,6 +5,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use rmx_proto::{DecodeError, EncodeError, Packet};
 
 const READ_CHUNK: usize = 64 * 1024;
+/// How much room an empty buffer keeps. More goes back, so that a burst does
+/// not hold on to memory for as long as the connection lives.
+const KEPT: usize = 1024 * 1024;
 
 /// A stream and the bytes in flight on it: those received which are not a
 /// whole packet yet, and those queued which the stream has not taken yet.
@@ -42,22 +45,23 @@ impl<S> Conn<S> {
 
     /// Queues `msg`; [`flush`](Self::flush) sends it.
     pub fn send<'a>(&mut self, msg: &impl Packet<'a>) -> Result<(), EncodeError> {
-        if self.unsent > self.queued.len() / 2 {
-            self.queued.drain(..self.unsent);
-            self.unsent = 0;
-        }
-        let start = self.queued.len();
-        self.queued.resize(start + rmx_proto::size(msg), 0);
-        let encoded = rmx_proto::encode(msg, &mut self.queued[start..]);
-        if encoded.is_err() {
-            self.queued.truncate(start);
-        }
-        encoded.map(drop)
+        self.compact();
+        crate::append(&mut self.queued, msg)
     }
 
     /// Queues a packet which is encoded already.
     pub fn send_raw(&mut self, packet: &[u8]) {
+        self.compact();
         self.queued.extend_from_slice(packet);
+    }
+
+    /// Drops the queued bytes the stream took, once they are most of the
+    /// queue: what is kept is never much more than the backlog.
+    fn compact(&mut self) {
+        if self.unsent > self.queued.len() / 2 {
+            self.queued.drain(..self.unsent);
+            self.unsent = 0;
+        }
     }
 
     /// Number of queued bytes the stream has not taken yet.
@@ -98,6 +102,9 @@ impl<S: Read> Conn<S> {
     pub fn fill(&mut self) -> io::Result<usize> {
         self.received.drain(..self.unread);
         self.unread = 0;
+        if self.received.is_empty() {
+            self.received.shrink_to(KEPT);
+        }
 
         let len = self.received.len();
         self.received.resize(len + READ_CHUNK, 0);
@@ -121,6 +128,7 @@ impl<S: Write> Conn<S> {
             }
         }
         self.queued.clear();
+        self.queued.shrink_to(KEPT);
         self.unsent = 0;
         Ok(true)
     }

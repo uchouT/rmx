@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use mio::net::UnixStream;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
-use rmx_core::session::{Outcome, Step};
+use rmx_core::session::{Answer, Outcome, Step};
 use rmx_core::{Conn, ConnId};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::Size;
@@ -186,6 +186,8 @@ struct Session<'a> {
     exited: OwnedFd,
     /// The PTY had more output than one turn's budget.
     more_output: bool,
+    /// What the PTY's output is read into.
+    chunk: Box<[u8]>,
 
     state: State,
     conns: BTreeMap<ConnId, ClientConn>,
@@ -230,6 +232,7 @@ impl<'a> Session<'a> {
             child,
             exited,
             more_output: false,
+            chunk: vec![0; READ_CHUNK].into_boxed_slice(),
             state: State::new(addr, terminal, size),
             conns: BTreeMap::new(),
             killed: false,
@@ -315,16 +318,16 @@ impl<'a> Session<'a> {
     /// gives the connection back.
     fn visit(&mut self, mut conn: ClientConn) {
         if let Ok(Some(packet)) = conn.raw() {
-            let Outcome { send, then, .. } = self.state.request(packet);
+            let Answer { send, then } = self.state.request(packet);
+            self.write_input();
             match then {
-                Step::Input => self.write_input(),
+                Step::Next => {}
                 // Hung up before the answer goes out.
                 Step::Kill => {
                     self.hang_up();
                     self.killed = true;
                 }
                 Step::Tell { conn, send } => self.tell(conn, &send),
-                Step::Next | Step::Close => {}
             }
             conn.skip();
             conn.send_raw(&send);
@@ -361,19 +364,18 @@ impl<'a> Session<'a> {
                         return false;
                     }
                 };
-                let Outcome { send, resize, then } = self.state.process(id, packet);
+                let Outcome {
+                    send,
+                    resize,
+                    close,
+                } = self.state.process(id, packet);
                 self.resize(resize);
-                match then {
-                    Step::Next => {}
-                    Step::Input => self.write_input(),
-                    Step::Kill => self.killed = true,
-                    Step::Tell { conn: to, send } => self.tell(to, &send),
-                    Step::Close => {
-                        conn.send_raw(&send);
-                        let _ = conn.flush();
-                        return false;
-                    }
+                if close {
+                    conn.send_raw(&send);
+                    let _ = conn.flush();
+                    return false;
                 }
+                self.write_input();
                 conn.skip();
                 conn.send_raw(&send);
             }
@@ -420,11 +422,13 @@ impl<'a> Session<'a> {
     /// Reads up to `budget` bytes of the process's output. The PTY is read
     /// whether or not anyone is attached: the process must never block on it.
     fn read_output(&mut self, budget: usize) {
-        let mut chunk = vec![0; READ_CHUNK];
+        // Out of `self` while it is read into, so that the rest of the
+        // session can change.
+        let mut chunk = std::mem::take(&mut self.chunk);
         let mut read = 0;
         while read < budget {
             let Some(master) = &self.master else { break };
-            match rustix::io::read(master, &mut chunk) {
+            match rustix::io::read(master, &mut chunk[..]) {
                 Ok(n) if n > 0 => {
                     read += n;
                     self.output(&chunk[..n]);
@@ -434,10 +438,11 @@ impl<'a> Session<'a> {
                 // side is closed fails with EIO.
                 _ => {
                     self.more_output = false;
-                    return;
+                    break;
                 }
             }
         }
+        self.chunk = chunk;
     }
 
     fn output(&mut self, bytes: &[u8]) {

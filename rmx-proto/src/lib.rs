@@ -18,11 +18,11 @@ mod cursor;
 mod error;
 mod frame;
 
-pub use self::cursor::{Reader, Writer};
 pub use self::error::{DecodeError, EncodeError};
 pub use self::frame::{MAX_PAYLOAD, decode, encode, next_packet, size};
 
-use self::cursor::str_size;
+use self::codec::Codec;
+use self::cursor::{Reader, Writer, str_size};
 
 /// The protocol version, sent in every packet.
 pub const VERSION: u8 = 2;
@@ -47,14 +47,23 @@ pub enum Place<'a> {
     New(&'a str),
 }
 
-/// What travels as one packet. Implementations describe the payload;
-/// [`encode`] and [`decode`] add and check the header.
-pub trait Packet<'a>: Sized {
-    fn packet_type(&self) -> u8;
-    /// Exactly the number of bytes [`write`](Self::write) writes.
-    fn payload_size(&self) -> usize;
-    fn write(&self, w: &mut Writer<'_>);
-    fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError>;
+/// A message which travels as one packet: what [`encode`] and [`decode`]
+/// take.
+pub trait Packet<'a>: Codec<'a> {}
+
+mod codec {
+    use crate::{DecodeError, Reader, Writer};
+
+    /// How a message is written as a packet's payload, and read back;
+    /// [`encode`](crate::encode) and [`decode`](crate::decode) add and check
+    /// the header.
+    pub trait Codec<'a>: Sized {
+        fn packet_type(&self) -> u8;
+        /// Exactly the number of bytes [`write`](Self::write) writes.
+        fn payload_size(&self) -> usize;
+        fn write(&self, w: &mut Writer<'_>);
+        fn read(packet_type: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError>;
+    }
 }
 
 impl<'a> SessionAddr<'a> {

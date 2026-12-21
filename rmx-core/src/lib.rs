@@ -16,12 +16,23 @@ pub mod control;
 pub mod session;
 pub mod terminal;
 
-use rmx_proto::{MAX_PAYLOAD, Packet, daemon};
+use rmx_proto::{EncodeError, MAX_PAYLOAD, Packet, daemon};
 
 pub use self::client::Client;
 pub use self::conn::Conn;
 pub use self::control::Control;
 pub use self::session::{ConnId, Session, Vt};
+
+/// Appends `packet` to `out`, encoded; nothing if it cannot be.
+fn append<'a>(out: &mut Vec<u8>, packet: &impl Packet<'a>) -> Result<(), EncodeError> {
+    let start = out.len();
+    out.resize(start + rmx_proto::size(packet), 0);
+    let encoded = rmx_proto::encode(packet, &mut out[start..]);
+    if encoded.is_err() {
+        out.truncate(start);
+    }
+    encoded.map(drop)
+}
 
 /// Appends `packet` to `out`, encoded.
 ///
@@ -29,11 +40,7 @@ pub use self::session::{ConnId, Session, Vt};
 /// rmx sends gets that large but a list of tens of thousands of sessions;
 /// such a packet is left out.
 fn push<'a>(out: &mut Vec<u8>, packet: &impl Packet<'a>) {
-    let start = out.len();
-    out.resize(start + rmx_proto::size(packet), 0);
-    if rmx_proto::encode(packet, &mut out[start..]).is_err() {
-        out.truncate(start);
-    }
+    let _ = append(out, packet);
 }
 
 /// Appends `bytes` to `out` as `Output` packets.

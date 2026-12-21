@@ -63,33 +63,33 @@ enum Flow {
     Lagging,
 }
 
-/// What a packet, or an event of the session's own, comes to.
+/// What a session connection's packet, or an event of the session's own,
+/// comes to.
 #[derive(Default)]
 pub struct Outcome {
     /// Packets for the connection, encoded.
     pub send: Vec<u8>,
     /// The size to give the PTY first, if it changed.
     pub resize: Option<Size>,
+    /// Close the connection once `send` is out: where its next packet starts
+    /// cannot be relied on.
+    pub close: bool,
+}
+
+/// What a request comes to.
+pub struct Answer {
+    /// The answer, encoded.
+    pub send: Vec<u8>,
     pub then: Step,
 }
 
-#[derive(Default)]
 pub enum Step {
-    /// The packet is dealt with; on to the next one.
-    #[default]
+    /// Nothing more than the answer.
     Next,
-    /// The packet is dealt with, and [`input`](Session::input) has more for
-    /// the PTY.
-    Input,
-    /// The packet asks for the session to end: hang up the PTY before `send`
-    /// goes out.
+    /// Hang up the PTY before the answer goes out.
     Kill,
-    /// The packet is dealt with, and `send` is for session connection
-    /// `conn`: packets encoded, to go out before those of the outcome.
+    /// `send` is for session connection `conn`: packets encoded.
     Tell { conn: ConnId, send: Vec<u8> },
-    /// Close the connection once `send` is out: where its next packet starts
-    /// cannot be relied on.
-    Close,
 }
 
 impl<V: Vt> Session<V> {
@@ -141,8 +141,12 @@ impl<V: Vt> Session<V> {
             Err(e) => {
                 let mut send = Vec::new();
                 push(&mut send, &daemon::SessionMessage::Error(e.into()));
-                let (resize, then) = (None, Step::Close);
-                return Outcome { send, resize, then };
+                let close = true;
+                return Outcome {
+                    send,
+                    close,
+                    ..Outcome::default()
+                };
             }
         };
         match message {
@@ -154,8 +158,10 @@ impl<V: Vt> Session<V> {
                     resize = self.follow_leader();
                 }
                 self.write(bytes);
-                let (send, then) = (Vec::new(), Step::Input);
-                Outcome { send, resize, then }
+                Outcome {
+                    resize,
+                    ..Outcome::default()
+                }
             }
             SessionMessage::Report(bytes) => {
                 // Every terminal answers the queries of the session's
@@ -164,15 +170,16 @@ impl<V: Vt> Session<V> {
                     return Outcome::default();
                 }
                 self.write(bytes);
-                Outcome::step(Step::Input)
+                Outcome::default()
             }
             SessionMessage::Resize(size) => {
                 if let Some(conn) = self.conns.get_mut(&id) {
                     conn.size = size;
                 }
-                let resize = self.follow_leader();
-                let (send, then) = (Vec::new(), Step::Next);
-                Outcome { send, resize, then }
+                Outcome {
+                    resize: self.follow_leader(),
+                    ..Outcome::default()
+                }
             }
             SessionMessage::Pause => {
                 if let Some(conn) = self.conns.get_mut(&id) {
@@ -192,7 +199,7 @@ impl<V: Vt> Session<V> {
 
     /// Takes a request about this session, of a control connection which is
     /// handed over for it and given back after.
-    pub fn request(&mut self, packet: &[u8]) -> Outcome {
+    pub fn request(&mut self, packet: &[u8]) -> Answer {
         let mut send = Vec::new();
         let then = match rmx_proto::decode(packet) {
             Ok(ControlMessage::Kill(_)) => {
@@ -202,7 +209,7 @@ impl<V: Vt> Session<V> {
             Ok(ControlMessage::Send { bytes, .. }) => {
                 self.write(bytes);
                 push(&mut send, &daemon::ControlMessage::Ok);
-                Step::Input
+                Step::Next
             }
             Ok(ControlMessage::History {
                 format, scrollback, ..
@@ -235,8 +242,7 @@ impl<V: Vt> Session<V> {
                 Step::Next
             }
         };
-        let resize = None;
-        Outcome { send, resize, then }
+        Answer { send, then }
     }
 
     /// The connection is gone. The oldest remaining one takes over from a
@@ -285,7 +291,7 @@ impl<V: Vt> Session<V> {
         Outcome::default()
     }
 
-    /// Input for the PTY, oldest first.
+    /// Input for the PTY, oldest first. Any packet or request may add to it.
     pub fn input(&self) -> &[u8] {
         &self.input
     }
@@ -316,8 +322,11 @@ impl<V: Vt> Session<V> {
         let resize = self.follow_leader();
         let mut send = Vec::new();
         push_output(&mut send, &self.vt.snapshot());
-        let then = Step::Next;
-        Outcome { send, resize, then }
+        Outcome {
+            send,
+            resize,
+            ..Outcome::default()
+        }
     }
 
     fn follow_leader(&mut self) -> Option<Size> {
@@ -327,14 +336,5 @@ impl<V: Vt> Session<V> {
             self.vt.resize(size);
             size
         })
-    }
-}
-
-impl Outcome {
-    fn step(then: Step) -> Self {
-        Self {
-            then,
-            ..Self::default()
-        }
     }
 }

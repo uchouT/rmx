@@ -1,7 +1,7 @@
 //! What a client sends.
 
 use crate::cursor::str_size;
-use crate::{DecodeError, Packet, Place, Reader, SessionAddr, Writer};
+use crate::{Codec, DecodeError, Packet, Place, Reader, SessionAddr, Writer};
 
 const LIST: u8 = 0x01;
 const RENAME: u8 = 0x02;
@@ -102,7 +102,9 @@ pub struct Size {
     pub ypixel: u16,
 }
 
-impl<'a> Packet<'a> for ControlMessage<'a> {
+impl<'a> Packet<'a> for ControlMessage<'a> {}
+
+impl<'a> Codec<'a> for ControlMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
             Self::List => LIST,
@@ -207,7 +209,9 @@ impl<'a> Packet<'a> for ControlMessage<'a> {
     }
 }
 
-impl<'a> Packet<'a> for SessionMessage<'a> {
+impl<'a> Packet<'a> for SessionMessage<'a> {}
+
+impl<'a> Codec<'a> for SessionMessage<'a> {
     fn packet_type(&self) -> u8 {
         match self {
             Self::Input(_) => INPUT,
