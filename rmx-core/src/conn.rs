@@ -19,6 +19,9 @@ pub struct Conn<S> {
     received: Vec<u8>,
     /// Start of the packets in `received` which were not handed out yet.
     unread: usize,
+    /// End of what was read into `received`. Past it is room for the next
+    /// read, zeroed once rather than for every read.
+    filled: usize,
     queued: Vec<u8>,
     /// Start of the bytes in `queued` which the stream has not taken yet.
     unsent: usize,
@@ -30,6 +33,7 @@ impl<S> Conn<S> {
             stream,
             received: Vec::new(),
             unread: 0,
+            filled: 0,
             queued: Vec::new(),
             unsent: 0,
         }
@@ -71,7 +75,7 @@ impl<S> Conn<S> {
 
     /// The next received packet as it came, if all of it is here.
     pub fn raw(&self) -> Result<Option<&[u8]>, DecodeError> {
-        rmx_proto::next_packet(&self.received[self.unread..])
+        rmx_proto::next_packet(&self.received[self.unread..self.filled])
     }
 
     /// Drops the next received packet: the one [`peek`](Self::peek) shows.
@@ -89,7 +93,7 @@ impl<S> Conn<S> {
     /// The next received message, or `None` until more bytes are
     /// [`fill`](Self::fill)ed in.
     pub fn recv<'a, M: Packet<'a>>(&'a mut self) -> Result<Option<M>, DecodeError> {
-        let Some(packet) = rmx_proto::next_packet(&self.received[self.unread..])? else {
+        let Some(packet) = rmx_proto::next_packet(&self.received[self.unread..self.filled])? else {
             return Ok(None);
         };
         self.unread += packet.len();
@@ -100,16 +104,22 @@ impl<S> Conn<S> {
 impl<S: Read> Conn<S> {
     /// Reads from the stream once. `Ok(0)` means the peer closed it.
     pub fn fill(&mut self) -> io::Result<usize> {
-        self.received.drain(..self.unread);
-        self.unread = 0;
-        if self.received.is_empty() {
-            self.received.shrink_to(KEPT);
+        if self.unread > 0 {
+            self.received.copy_within(self.unread..self.filled, 0);
+            self.filled -= self.unread;
+            self.unread = 0;
+        }
+        if self.filled == 0 && self.received.len() > KEPT {
+            self.received.truncate(KEPT);
+            self.received.shrink_to_fit();
         }
 
-        let len = self.received.len();
-        self.received.resize(len + READ_CHUNK, 0);
-        let read = self.stream.read(&mut self.received[len..]);
-        self.received.truncate(len + *read.as_ref().unwrap_or(&0));
+        let room = self.filled + READ_CHUNK;
+        if self.received.len() < room {
+            self.received.resize(room, 0);
+        }
+        let read = self.stream.read(&mut self.received[self.filled..]);
+        self.filled += *read.as_ref().unwrap_or(&0);
         read
     }
 }

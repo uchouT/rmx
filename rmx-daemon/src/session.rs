@@ -425,13 +425,21 @@ impl<'a> Session<'a> {
         // Out of `self` while it is read into, so that the rest of the
         // session can change.
         let mut chunk = std::mem::take(&mut self.chunk);
+        // A read often gets no more than the line or two written since the
+        // last one. What one turn reads goes out as one packet per chunk, not
+        // one per read: each packet costs a wakeup and a write on both sides.
+        let mut filled = 0;
         let mut read = 0;
         while read < budget {
             let Some(master) = &self.master else { break };
-            match rustix::io::read(master, &mut chunk[..]) {
+            match rustix::io::read(master, &mut chunk[filled..]) {
                 Ok(n) if n > 0 => {
                     read += n;
-                    self.output(&chunk[..n]);
+                    filled += n;
+                    if filled == chunk.len() {
+                        self.output(&chunk);
+                        filled = 0;
+                    }
                 }
                 Err(Errno::INTR) => {}
                 // No more for now, or for good: reading a PTY whose other
@@ -441,6 +449,9 @@ impl<'a> Session<'a> {
                     break;
                 }
             }
+        }
+        if filled > 0 {
+            self.output(&chunk[..filled]);
         }
         self.chunk = chunk;
     }
