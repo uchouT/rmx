@@ -7,6 +7,10 @@
 //! that worked: if it did not, the terminal stays where it is. What the user
 //! types meanwhile waits, and goes where the terminal ends up.
 
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use rmx_proto::client::{ControlMessage, Directory, SessionMessage, Size};
 use rmx_proto::daemon::{self, Exit, SessionInfo};
 use rmx_proto::{MAX_PAYLOAD, Place, SessionAddr};

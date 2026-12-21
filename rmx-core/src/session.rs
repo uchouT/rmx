@@ -1,7 +1,10 @@
 //! A session's side: its terminal, its session connections, and the requests
 //! about it.
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned as _;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use rmx_proto::client::{ControlMessage, Format, SessionMessage, Size};
 use rmx_proto::daemon::{self, Error, Exit};

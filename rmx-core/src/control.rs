@@ -1,8 +1,11 @@
 //! The control thread's side: which sessions there are, and the requests of
 //! control connections.
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned as _;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use rmx_proto::client::{ControlMessage, Directory, Size};
 use rmx_proto::daemon::{self, Error, SessionInfo};

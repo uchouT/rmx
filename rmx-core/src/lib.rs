@@ -8,17 +8,24 @@
 //! thing the caller does next. The caller owns the sockets, the PTY and the
 //! terminal, and only carries that out.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub mod client;
+#[cfg(feature = "std")]
 pub mod conn;
 pub mod control;
 pub mod session;
 pub mod terminal;
 
+use alloc::vec::Vec;
+
 use rmx_proto::{EncodeError, MAX_PAYLOAD, Packet, daemon};
 
 pub use self::client::Client;
+#[cfg(feature = "std")]
 pub use self::conn::Conn;
 pub use self::control::Control;
 pub use self::session::{ConnId, Session, Vt};

@@ -33,6 +33,8 @@ fn ci(sh: &Shell) -> Result<()> {
     doctor(sh)?;
     cmd!(sh, "cargo fmt --all --check").run()?;
     cmd!(sh, "cargo clippy --workspace --all-targets -- -D warnings").run()?;
+    // Alone, so that no other package turns its `std` feature on.
+    cmd!(sh, "cargo clippy -p rmx-core --all-targets -- -D warnings").run()?;
     cmd!(sh, "cargo test --workspace").run()?;
     Ok(())
 }

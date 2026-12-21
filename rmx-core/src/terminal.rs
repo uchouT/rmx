@@ -107,7 +107,7 @@ fn kitty(params: &[u8]) -> Input {
     };
 
     const RELEASE: u32 = 3;
-    const MODIFIER_KEYS: std::ops::RangeInclusive<u32> = 57441..=57454;
+    const MODIFIER_KEYS: core::ops::RangeInclusive<u32> = 57441..=57454;
     const CTRL: u32 = 0b100;
     const SHIFT: u32 = 0b1;
     const LOCKS: u32 = 0b1100_0000;

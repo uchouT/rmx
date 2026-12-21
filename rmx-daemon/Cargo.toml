@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 rmx-proto.workspace = true
-rmx-core.workspace = true
+rmx-core = { workspace = true, features = ["std"] }
 rmx-vt.workspace = true
 mio.workspace = true
 rustix.workspace = true
