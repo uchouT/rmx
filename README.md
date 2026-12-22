@@ -18,6 +18,20 @@ While attached, press `ctrl-b` and then `d` to detach, `c` for a new session,
 and previous group, `s` for the popup. `rmx` with no arguments lists the
 commands.
 
+`ctrl-b` is the prefix key; pressed twice, it goes to the session. To use
+another, name it in `RMX_PREFIX`:
+
+```sh
+export RMX_PREFIX=C-a    # or A-x, C-A-a, C-space, f5, S-f5, Super-a, 'C-\'
+```
+
+`C-`, `A-`, `S-` and `Super-` are ctrl, alt, shift and super. After them comes
+a character, or one of `space`, `tab`, `enter`, `esc`, `backspace`, `ins`,
+`del`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right` and
+`f1` to `f12`. Some keys look the same to a program: `C-i` is `tab`, `C-m` is
+`enter`, and `esc` quickly followed by a key may be that key with alt. Not
+every terminal sends combinations like `C-S-a` or `Super-a`.
+
 `rmx attach` typed inside a session moves the terminal it was typed in,
 rather than nesting. When a session ends, its terminals move on to the
 group's session used last.

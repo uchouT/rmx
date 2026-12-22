@@ -17,32 +17,7 @@ use rmx_proto::daemon::ControlMessage as Answer;
 
 use self::target::{Session, Target};
 
-const USAGE: &str = "\
-usage: rmx <command>
-
-  a, attach <group>              attach to the group's last used session; the
-                                 group is created if it does not exist
-  a, attach <group> -s <id>      attach to that session of the group
-  a, attach <group> -n           attach to a new session of the group
-                                 (in a session, its terminal switches there)
-  ls, list                       list sessions as <group>:<id> and name; a *
-                                 marks $RMX_SESSION
-  kill <group>:<id>              end a session
-  rename <group>:<id> <name>     set a session's display name
-  send <group>:<id> [<text>]     write the text, or stdin, to a session as if
-                                 typed; nothing is added, not even a newline
-  history [<group>:<id>]         print a session's scrollback and screen, or
-          [--vt] [--screen | --scrollback <lines>]
-                                 those of $RMX_SESSION; --vt keeps the styles
-
-while attached, press ctrl-b and then:
-
-  d       detach
-  c       new session in the group
-  h, l    previous, next session of the group
-  j, k    next, previous group, at the session used last
-  s       run $RMX_POPUP, if set, to pick a session
-  ctrl-b  send ctrl-b";
+const USAGE: &str = include_str!("../usage.txt").trim_ascii_end();
 
 fn main() -> ExitCode {
     match run() {

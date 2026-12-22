@@ -9,10 +9,10 @@ const MOTION: u32 = 32;
 /// One thing a terminal sends to the program in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    /// A key which produces this ASCII byte. Ctrl and a letter produce a
-    /// control byte, whichever way the terminal encodes them.
-    Key(u8),
-    /// Anything else the user does: another key, a mouse button, a paste.
+    /// A key, whichever way the terminal encodes it.
+    Key(Key),
+    /// Anything else the user does: text beyond ASCII, a mouse button, a
+    /// paste.
     Action,
     /// What the terminal sends on its own: an answer to a query, a report of
     /// focus or of the mouse moving, a key being released, a modifier on its
@@ -33,17 +33,113 @@ impl Input {
     /// The thing at the front of `bytes`, and the number of bytes it takes.
     fn parse(bytes: &[u8]) -> (Self, usize) {
         match *bytes {
+            // With nothing behind it, no sequence starts here: this is Alt
+            // and a key.
+            [ESC, _] => (Self::Key(Key::byte(ESC)), 1),
             [ESC, b'[', ref rest @ ..] => csi(rest),
             // SS3, which some terminals send function keys in.
-            [ESC, b'O', _, ..] => (Self::Action, 3),
+            [ESC, b'O', end, ..] => (Self::Key(Key::new(1, end, 0)), 3),
             // OSC, DCS, APC, PM and SOS: strings, which only answers are.
             [ESC, b']' | b'P' | b'_' | b'^' | b'X', ref rest @ ..] => {
                 (Self::Report, 2 + string(rest))
             }
-            [c @ 0..0x80, ..] => (Self::Key(c), 1),
+            [c @ 0..0x80, ..] => (Self::Key(Key::byte(c)), 1),
             [lead, ..] => (Self::Action, utf8_len(lead)),
             [] => (Self::Action, 0),
         }
+    }
+}
+
+/// A key and the modifiers held with it, as the kitty keyboard protocol
+/// writes them: `CSI code ; modifiers end`.
+///
+/// The control bytes which terminals send without that protocol stand for
+/// several keys. Those are one key here, so that a key is the same whether or
+/// not the program in the session has asked for the protocol: Ctrl-I is Tab,
+/// Ctrl-M is Enter, Ctrl-[ is Esc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    code: u32,
+    end: u8,
+    modifiers: u8,
+}
+
+impl Key {
+    pub const SHIFT: u8 = 0b1;
+    pub const ALT: u8 = 0b10;
+    pub const CTRL: u8 = 0b100;
+    pub const SUPER: u8 = 0b1000;
+
+    /// The key of `CSI code ; modifiers end`, in the one form it has here.
+    pub fn new(code: u32, end: u8, modifiers: u8) -> Self {
+        let held = |modifier| modifiers & modifier != 0;
+        let (code, end, modifiers) = match (code, end) {
+            (65..=90, b'u') => (code + 32, end, modifiers | Self::SHIFT),
+            (1, b'Z') => (9, b'u', modifiers | Self::SHIFT),
+            (1 | 7, b'~') => (1, b'H', modifiers),
+            (4 | 8, b'~') => (1, b'F', modifiers),
+            (11, b'~') => (1, b'P', modifiers),
+            (12, b'~') => (1, b'Q', modifiers),
+            (1, b'R') => (13, b'~', modifiers),
+            (14, b'~') => (1, b'S', modifiers),
+            (_, b'u') if held(Self::CTRL) && !held(Self::SHIFT) => match u8::try_from(code) {
+                Ok(b'i') => (9, end, modifiers & !Self::CTRL),
+                Ok(b'm') => (13, end, modifiers & !Self::CTRL),
+                Ok(b'[') => (27, end, modifiers & !Self::CTRL),
+                Ok(b'@') => (32, end, modifiers),
+                Ok(b'/') => (u32::from(b'_'), end, modifiers),
+                _ => (code, end, modifiers),
+            },
+            _ => (code, end, modifiers),
+        };
+        Self {
+            code,
+            end,
+            modifiers,
+        }
+    }
+
+    /// The character the key types, if it is a key which types one.
+    pub fn char(self) -> Option<char> {
+        let types = self.end == b'u' && self.modifiers == 0;
+        char::from_u32(self.code).filter(|_| types)
+    }
+
+    /// Takes this key off the front of `bytes`, if it is there; returns its
+    /// bytes.
+    ///
+    /// Without the kitty keyboard protocol, a key held with Alt is ESC and
+    /// the key, and so are Esc and the key pressed one after the other. Both
+    /// are taken for the first.
+    pub fn take<'a>(self, bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let mut rest = *bytes;
+        if rest.is_empty() {
+            return None;
+        }
+        let (mut found, raw) = Input::take(&mut rest);
+        let mut wanted = self;
+        if raw == [ESC] && self.modifiers & Self::ALT != 0 && !rest.is_empty() {
+            found = Input::take(&mut rest).0;
+            wanted.modifiers &= !Self::ALT;
+        }
+        if found != Input::Key(wanted) {
+            return None;
+        }
+        let (raw, rest) = bytes.split_at(bytes.len() - rest.len());
+        *bytes = rest;
+        Some(raw)
+    }
+
+    /// The key a terminal sends the ASCII byte `c` for.
+    fn byte(c: u8) -> Self {
+        let (code, modifiers) = match c {
+            0 => (b' ', Self::CTRL),
+            9 | 13 | ESC => (c, 0),
+            1..=26 => (c | 0x60, Self::CTRL),
+            28..=31 => (c | 0x40, Self::CTRL),
+            _ => (c, 0),
+        };
+        Self::new(code.into(), b'u', modifiers)
     }
 }
 
@@ -84,41 +180,46 @@ fn csi(rest: &[u8]) -> (Input, usize) {
             };
             return (input, len + 3);
         }
-        (_, b'u') => kitty(params),
+        (_, b'A'..=b'H' | b'P'..=b'S' | b'Z' | b'u' | b'~') => key(params, end),
         _ => Input::Action,
     };
     (input, len)
 }
 
-/// A key in the kitty keyboard protocol: `code[:alternates] [;
-/// modifiers[:event]] ...`.
-fn kitty(params: &[u8]) -> Input {
+/// A key, from the parameters and the last byte of its sequence:
+/// `code[:alternates] [; modifiers[:event]] ...`, as xterm and the kitty
+/// keyboard protocol have it.
+fn key(params: &[u8], end: u8) -> Input {
     let mut fields = params.split(|&b| b == b';');
-    let mut field = |default| {
+    let mut field = || {
         let mut subfields = fields.next().unwrap_or_default().split(|&b| b == b':');
-        let mut subfield = |default| match subfields.next() {
-            Some([]) | None => Some(default),
+        let mut subfield = || match subfields.next() {
+            Some([]) | None => Some(1),
             Some(digits) => number(digits),
         };
-        Some((subfield(default)?, subfield(1)?))
+        Some((subfield()?, subfield()?))
     };
-    let (Some((code, _)), Some((modifiers, event))) = (field(0), field(1)) else {
+    let (Some((code, _)), Some((modifiers, event))) = (field(), field()) else {
         return Input::Action;
     };
 
     const RELEASE: u32 = 3;
     const MODIFIER_KEYS: core::ops::RangeInclusive<u32> = 57441..=57454;
-    const CTRL: u32 = 0b100;
-    const SHIFT: u32 = 0b1;
-    const LOCKS: u32 = 0b1100_0000;
+    const LOCKS: u8 = 0b1100_0000;
 
-    let modifiers = modifiers.saturating_sub(1) & !LOCKS;
-    let ascii = u8::try_from(code).ok().filter(u8::is_ascii);
-    match ascii {
-        _ if event == RELEASE || MODIFIER_KEYS.contains(&code) => Input::Report,
-        Some(c) if modifiers & !SHIFT == 0 => Input::Key(c),
-        Some(c @ b'a'..=b'z') if modifiers == CTRL => Input::Key(c & 0x1f),
-        _ => Input::Action,
+    if event == RELEASE || MODIFIER_KEYS.contains(&code) {
+        return Input::Report;
+    }
+    let (code, end) = match (code, end) {
+        // The start and the end of a paste.
+        (200 | 201, b'~') => return Input::Action,
+        // xterm's modifyOtherKeys: the code is the third parameter.
+        (27, b'~') => (field().map_or(0, |(code, _)| code), b'u'),
+        key => key,
+    };
+    match u8::try_from(modifiers.saturating_sub(1)) {
+        Ok(modifiers) => Input::Key(Key::new(code, end, modifiers & !LOCKS)),
+        Err(_) => Input::Action,
     }
 }
 

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
 use rmx_core::client::{End, Link, Move, Outcome, Step};
+use rmx_core::terminal::Key;
 use rmx_proto::client::ControlMessage;
 use rmx_proto::daemon::Exit;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
@@ -30,9 +31,10 @@ const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
 
 /// The variables which describe where the client runs rather than where the
 /// daemon does: a new session gets the client's.
-const CLIENT_ENV: [&str; 10] = [
+const CLIENT_ENV: [&str; 11] = [
     "TERM",
     "DISPLAY",
+    "WAYLAND_DISPLAY",
     "XAUTHORITY",
     "WINDOWID",
     "SSH_AUTH_SOCK",
@@ -121,6 +123,7 @@ impl Attached {
     fn new(target: &Target) -> Result<Self> {
         // First, because it is what tells a terminal from anything else.
         let tty = Tty::raw()?;
+        let prefix = Prefix::from_env()?;
         let poll = Poll::new()?;
         // INT and QUIT are listed to be survived: a popup shares the
         // terminal, and ctrl-c typed into it is not meant for the client.
@@ -150,7 +153,7 @@ impl Attached {
             tty,
             poll,
             signals,
-            prefix: Prefix::default(),
+            prefix,
             session: None,
             pending: None,
             client,
@@ -374,15 +377,15 @@ impl Attached {
     }
 
     /// The key pressed after the prefix.
-    fn command(&mut self, key: u8) -> Result<Option<Done>> {
-        let to = match key {
-            b'd' => return Ok(Some(Done::Detached)),
-            b's' => return self.popup(),
-            b'c' => Move::NewSession,
-            b'h' => Move::PreviousSession,
-            b'l' => Move::NextSession,
-            b'j' => Move::NextGroup,
-            b'k' => Move::PreviousGroup,
+    fn command(&mut self, key: Key) -> Result<Option<Done>> {
+        let to = match key.char() {
+            Some('d') => return Ok(Some(Done::Detached)),
+            Some('s') => return self.popup(),
+            Some('c') => Move::NewSession,
+            Some('h') => Move::PreviousSession,
+            Some('l') => Move::NextSession,
+            Some('j') => Move::NextGroup,
+            Some('k') => Move::PreviousGroup,
             _ => return Ok(None),
         };
         match self.client.step(to) {

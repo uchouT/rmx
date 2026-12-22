@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Prefix keys, after `ctrl-b`: `d` detach, `c` new session, `h`/`l` previous
   and next session, `j`/`k` next and previous group, `s` popup, `ctrl-b` to
   send `ctrl-b`; recognized under the kitty keyboard protocol too
+- `RMX_PREFIX` names another prefix key, such as `C-a`, `A-x` or `f5`
 - Popups: `ctrl-b s` lends the terminal to `$RMX_POPUP`, which can switch
   the client with `rmx attach`; there is none by default
 - `rmx-select`, a picker for `$RMX_POPUP` which starts on the current

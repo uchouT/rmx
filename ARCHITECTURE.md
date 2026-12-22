@@ -16,7 +16,7 @@
 ```
 src/          rmx（唯一的二进制）：CLI、attach 循环、popup 宿主、`rmx daemon`
 rmx-proto/    包与编解码，见 PROTOCOL.md。no_std，无 IO
-rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；Conn；定义 Vt trait；分辨终端发来的按键与报告
+rmx-core/     协议三方的状态机，不做 IO：Control、Session、Client；定义 Vt trait；分辨终端发来的按键与报告。no_std；读写流的 Conn 在 `std` feature 之后
 rmx-vt/       libghostty-vt 的薄封装，实现 Vt trait：feed、resize、快照、history
 rmx-daemon/   控制线程、session 线程、PTY；由 `rmx daemon` 进入。平台差异全在 `src/sys/`
 xtask/        cargo xtask：ci、doctor
@@ -169,6 +169,6 @@ CI：`cargo xtask ci`（fmt、`clippy -D warnings`、test），GitHub Actions �
 
 ## v1 范围
 
-- **实现**：单 daemon、group、前缀键（`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（`$RMX_POPUP`，单向通道，rmx 不带默认的）、`attach`/`ls`/`kill`/`rename`/`history`/`send`；session 结束后落到组内的另一个 session，session 与 popup 里的 `attach` 切换终端。
-- **暂不实现**：热升级与状态导出/导入、fd store、systemd socket activation、`events` 流、`--wait`、popup 回复通道、前缀键配置、macOS、模糊测试与基准。
+- **实现**：单 daemon、group、前缀键（默认 `ctrl-b`，`$RMX_PREFIX` 可换；`d` `c` `h` `l` `j` `k` `s`）、快照恢复（含 scrollback）、popup（`$RMX_POPUP`，单向通道，rmx 不带默认的）、`attach`/`ls`/`kill`/`rename`/`history`/`send`；session 结束后落到组内的另一个 session，session 与 popup 里的 `attach` 切换终端。
+- **暂不实现**：热升级与状态导出/导入、fd store、systemd socket activation、`events` 流、`--wait`、popup 回复通道、前缀之后各键的配置、macOS、模糊测试与基准。
 - **已知不足**：被拆在两次 read 之间的 kitty 前缀序列不会被识别。
