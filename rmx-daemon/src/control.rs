@@ -97,12 +97,12 @@ struct Daemon {
     /// The threads of sessions which ended, while they see their clients
     /// off.
     ending: Vec<JoinHandle<()>>,
-    conns: HashMap<Token, Pending>,
+    conns: HashMap<Token, ControlConn>,
     next_conn: usize,
 }
 
 /// A control connection.
-struct Pending {
+struct ControlConn {
     conn: ClientConn,
     /// Its last answer is on its way and nothing more is read from it.
     closing: bool,
@@ -138,7 +138,7 @@ impl Daemon {
             .is_ok()
         {
             let closing = false;
-            self.conns.insert(token, Pending { conn, closing });
+            self.conns.insert(token, ControlConn { conn, closing });
             // A connection which a session gave back may have come with
             // packets.
             self.serve(token);
@@ -167,11 +167,11 @@ impl Daemon {
     /// Carries out what a control connection has sent. It is taken out of
     /// `conns` and only put back if it stays with this thread.
     fn serve(&mut self, token: Token) {
-        let Some(mut pending) = self.conns.remove(&token) else {
+        let Some(mut client) = self.conns.remove(&token) else {
             return;
         };
-        while !pending.closing {
-            match pending.conn.fill() {
+        while !client.closing {
+            match client.conn.fill() {
                 Ok(0) => return,
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -179,14 +179,14 @@ impl Daemon {
                 Err(_) => return,
             }
         }
-        while !pending.closing {
-            let packet = match pending.conn.raw() {
+        while !client.closing {
+            let packet = match client.conn.raw() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
                 // Where the next packet starts cannot be relied on.
                 Err(e) => {
-                    let _ = pending.conn.send(&daemon::ControlMessage::Error(e.into()));
-                    pending.closing = true;
+                    let _ = client.conn.send(&daemon::ControlMessage::Error(e.into()));
+                    client.closing = true;
                     break;
                 }
             };
@@ -200,7 +200,7 @@ impl Daemon {
             let away = match then {
                 Step::Next => None,
                 Step::Close => {
-                    pending.closing = true;
+                    client.closing = true;
                     None
                 }
                 Step::Visit { addr } => Some(Away::Visit((addr.group.to_owned(), addr.id))),
@@ -217,9 +217,9 @@ impl Daemon {
                     };
                     if let Err(errno) = started {
                         state.exited(SessionAddr { group: &group, id });
-                        pending.conn.skip();
+                        client.conn.skip();
                         let error = daemon::ControlMessage::Error(Error::Spawn { errno });
-                        let _ = pending.conn.send(&error);
+                        let _ = client.conn.send(&error);
                         continue;
                     }
                     let addr = (group, id);
@@ -227,34 +227,34 @@ impl Daemon {
                 }
             };
             let Some(away) = away else {
-                pending.conn.skip();
-                pending.conn.send_raw(&send);
+                client.conn.skip();
+                client.conn.send_raw(&send);
                 continue;
             };
             // A visit leaves its request for the session to read; an attach
             // is dealt with, and the session reads on from what follows it.
             let visit = matches!(away, Away::Visit(_));
             if !visit {
-                pending.conn.skip();
+                client.conn.skip();
             }
-            match self.hand_over(token, pending.conn, away) {
+            match self.hand_over(token, client.conn, away) {
                 Ok(()) => return,
                 // The session ended a moment ago; its exit is on its way here.
                 Err(conn) => {
-                    pending.conn = conn;
+                    client.conn = conn;
                     if visit {
-                        pending.conn.skip();
+                        client.conn.skip();
                     }
                     let error = daemon::ControlMessage::Error(Error::NoSession);
-                    let _ = pending.conn.send(&error);
+                    let _ = client.conn.send(&error);
                 }
             }
         }
-        match pending.conn.flush() {
+        match client.conn.flush() {
             // Dropping the connection closes it.
-            Ok(true) if pending.closing => {}
+            Ok(true) if client.closing => {}
             Ok(_) => {
-                self.conns.insert(token, pending);
+                self.conns.insert(token, client);
             }
             Err(_) => {}
         }

@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use rmx_proto::MAX_PAYLOAD;
+use rmx_proto::MAX_PACKET;
 use rmx_proto::client::{ControlMessage, Format};
 use rmx_proto::daemon::ControlMessage as Answer;
 
@@ -114,8 +114,10 @@ fn list() -> Result<()> {
 /// Writes bytes to a session's PTY, as the user's typing is.
 fn input(target: &Target, bytes: &[u8]) -> Result<()> {
     let addr = target.addr()?;
-    // What a packet holds besides the bytes: the address.
-    let room = MAX_PAYLOAD - (4 + addr.group.len() + 4);
+    // What a packet holds besides the bytes: the address. One whose address
+    // alone is too large fails to encode.
+    let empty = ControlMessage::Send { addr, bytes: &[] };
+    let room = MAX_PACKET.saturating_sub(rmx_proto::size(&empty));
     let chunks = bytes.chunks(room.max(1));
     let packets: Vec<_> = chunks
         .map(|bytes| ControlMessage::Send { addr, bytes })

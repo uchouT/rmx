@@ -7,6 +7,8 @@ const HEADER_SIZE: usize = 6;
 
 /// The largest payload a packet may have.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// The largest packet: a header and the largest payload.
+pub const MAX_PACKET: usize = HEADER_SIZE + MAX_PAYLOAD;
 
 /// The complete packet at the start of `bytes`, or `None` if more bytes have
 /// to arrive first. Pass it to [`decode`], then drop its bytes from the buffer.

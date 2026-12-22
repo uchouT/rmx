@@ -19,7 +19,7 @@ mod error;
 mod frame;
 
 pub use self::error::{DecodeError, EncodeError};
-pub use self::frame::{MAX_PAYLOAD, decode, encode, next_packet, size};
+pub use self::frame::{MAX_PACKET, MAX_PAYLOAD, decode, encode, next_packet, size};
 
 use self::codec::Codec;
 use self::cursor::{Reader, Writer, str_size};

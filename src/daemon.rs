@@ -46,7 +46,7 @@ pub fn connect_or_start() -> Result<DaemonConn> {
 /// Sends what is queued and waits for the daemon's next answer.
 pub fn reply(conn: &mut DaemonConn) -> Result<daemon::ControlMessage<'_>> {
     conn.flush()?;
-    while conn.peek::<daemon::ControlMessage>()?.is_none() {
+    while conn.raw()?.is_none() {
         if conn.fill()? == 0 {
             bail!("the daemon closed the connection");
         }

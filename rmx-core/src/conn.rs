@@ -78,16 +78,11 @@ impl<S> Conn<S> {
         rmx_proto::next_packet(&self.received[self.unread..self.filled])
     }
 
-    /// Drops the next received packet: the one [`peek`](Self::peek) shows.
+    /// Drops the next received packet: the one [`raw`](Self::raw) shows.
     pub fn skip(&mut self) {
         if let Ok(Some(packet)) = self.raw() {
             self.unread += packet.len();
         }
-    }
-
-    /// What [`recv`](Self::recv) would return, without taking it.
-    pub fn peek<'a, M: Packet<'a>>(&'a self) -> Result<Option<M>, DecodeError> {
-        self.raw()?.map(rmx_proto::decode).transpose()
     }
 
     /// The next received message, or `None` until more bytes are

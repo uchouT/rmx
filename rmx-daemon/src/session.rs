@@ -31,6 +31,7 @@ const WAKE: Token = Token(0);
 const MASTER: Token = Token(1);
 const CHILD: Token = Token(2);
 const FIRST_CLIENT: usize = 3;
+const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
 
 const READ_CHUNK: usize = 64 * 1024;
 /// How much PTY output is handled before other event sources get a turn.
@@ -175,7 +176,6 @@ impl Drop for Ended {
 }
 
 struct Session<'a> {
-    addr: SessionAddr<'a>,
     poll: Poll,
     commands: &'a Receiver<Command>,
     ended: &'a Ended,
@@ -214,9 +214,8 @@ impl<'a> Session<'a> {
         } = pty;
         let terminal = Terminal::new(size).map_err(io::Error::other)?;
 
-        let both = Interest::READABLE | Interest::WRITABLE;
         poll.registry()
-            .register(&mut SourceFd(&master.as_raw_fd()), MASTER, both)?;
+            .register(&mut SourceFd(&master.as_raw_fd()), MASTER, BOTH)?;
         poll.registry().register(
             &mut SourceFd(&exited.as_raw_fd()),
             CHILD,
@@ -224,7 +223,6 @@ impl<'a> Session<'a> {
         )?;
 
         Ok(Self {
-            addr,
             poll,
             commands,
             ended,
@@ -248,7 +246,7 @@ impl<'a> Session<'a> {
             if let Err(e) = self.poll.poll(&mut events, timeout)
                 && e.kind() != ErrorKind::Interrupted
             {
-                eprintln!("rmx: {}:{}: poll: {e}", self.addr.group, self.addr.id);
+                eprintln!("rmx: {}:{}: poll: {e}", self.ended.group, self.ended.id);
                 return self.kill();
             }
 
@@ -298,11 +296,10 @@ impl<'a> Session<'a> {
         let (id, Outcome { send, resize, .. }) = self.state.join(name, size);
         self.resize(resize);
         let token = Token(id.0 + FIRST_CLIENT);
-        let both = Interest::READABLE | Interest::WRITABLE;
         if self
             .poll
             .registry()
-            .register(conn.stream_mut(), token, both)
+            .register(conn.stream_mut(), token, BOTH)
             .is_err()
         {
             return self.gone(id);
