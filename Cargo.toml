@@ -42,6 +42,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "rmx"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 rmx-proto.workspace = true
 rmx-core = { workspace = true, features = ["std"] }
@@ -51,6 +56,10 @@ mio.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true
 signal-hook-mio.workspace = true
+
+[dev-dependencies]
+pty-process = "0.5"
+tempfile = "3"
 
 [lints]
 workspace = true

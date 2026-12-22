@@ -1,0 +1,40 @@
+[package]
+name = "rmx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of rmx's workspace: this needs a nightly compiler.
+[workspace]
+
+[lib]
+name = "oracle"
+path = "../it/oracle.rs"
+test = false
+doctest = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rmx-core = { path = "../../rmx-core", features = ["std"] }
+rmx-proto = { path = "../../rmx-proto" }
+
+[[bin]]
+name = "packet"
+path = "targets/packet.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "stream"
+path = "targets/stream.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "input"
+path = "targets/input.rs"
+test = false
+doc = false

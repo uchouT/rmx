@@ -117,4 +117,24 @@ passes on a developer's machine passes there.
 
 ### Testing
 
-There are no tests yet.
+Tests are at the boundaries, where behavior stays while the code behind it
+changes: a terminal rmx runs in, the bytes on the socket, and the packets
+which go in and out of a `Client`. What a race decides over a socket is tested
+on the `Client`, where the order is given.
+
+All are in [`tests/it`](./tests/it), one binary, as each file directly in
+`tests/` would be linked on its own. The harnesses of the crates are off:
+
+```sh
+cargo test                # everything
+cargo test cli::          # one module
+```
+
+`oracle.rs` there has what holds for any bytes. [`tests/fuzz`](./tests/fuzz)
+runs it on random ones; bytes it finds become one more call of the oracle in
+`tests/it`. It takes a nightly compiler and `cargo install cargo-fuzz`, and is
+not part of CI:
+
+```sh
+cargo +nightly fuzz run packet --fuzz-dir tests/fuzz    # or stream, input
+```

@@ -1,0 +1,132 @@
+//! What the user of a terminal sees.
+//!
+//! The shell echoes what is typed, so what a test waits for is never in what
+//! it types: `$((1+1))` shows as `2` only once the shell ran it.
+
+use rmx_proto::client::{ControlMessage, Directory, SessionMessage, Size};
+use rmx_proto::daemon::{self, Error};
+use rmx_proto::{Place, SessionAddr};
+
+use crate::term::{RMX, Rmx, eventually};
+
+#[test]
+fn a_session_outlives_its_terminal() {
+    let rmx = Rmx::new();
+    let mut term = rmx.attach("work");
+    term.input("echo first-$((1+1))\r");
+    term.expect("first-2");
+    term.input("\x02d");
+    term.expect("[detached from work:0]");
+    assert_eq!(rmx.run(&["ls"]), "work:0\t\n");
+
+    rmx.run(&["send", "work:0", "echo second-$((1+1))\r"]);
+    eventually(|| rmx.run(&["history", "work:0"]).contains("second-2"));
+    rmx.run(&["rename", "work:0", "main"]);
+    assert_eq!(rmx.run(&["ls"]), "work:0\tmain\n");
+
+    let mut term = rmx.attach("work");
+    term.expect("first-2");
+    term.expect("second-2");
+}
+
+#[test]
+fn the_end_of_a_session_leads_to_the_one_used_last_and_in_the_end_nowhere() {
+    let rmx = Rmx::new();
+    let mut term = rmx.attach("g");
+    term.input("echo zero-$((1+1))\r");
+    term.expect("zero-2");
+    term.input("\x02cecho one-$((1+1))\r");
+    term.expect("one-2");
+    term.input("\x02cexit\r");
+    term.expect("one-2");
+    term.input("exit\r");
+    term.expect("zero-2");
+    term.input("exit 3\r");
+    term.expect("[g:0 exited with status 3]");
+    // The daemon goes with the last session.
+    eventually(|| !rmx.socket().exists());
+    assert_eq!(rmx.run(&["ls"]), "");
+}
+
+#[test]
+fn keys_typed_behind_a_move_go_where_it_leads() {
+    let rmx = Rmx::new();
+    let mut term = rmx.attach("g");
+    // A move pressed during another, such as the first attach, is ignored.
+    term.input("echo here-$((1+1))\r");
+    term.expect("here-2");
+    for (key, session) in [("c", "g:1"), ("c", "g:2"), ("h", "g:1"), ("l", "g:2")] {
+        term.input(&format!("\x02{key}echo {key}:$RMX_SESSION\r"));
+        term.expect(&format!("{key}:{session}"));
+    }
+}
+
+#[test]
+fn attach_in_a_session_or_a_popup_moves_the_terminal() {
+    let rmx = Rmx::new();
+    for group in ["other", "popup"] {
+        let mut term = rmx.attach(group);
+        term.input(&format!("echo {group}-$((1+1))\r"));
+        term.expect(&format!("{group}-2"));
+    }
+    let mut term = rmx.attach("g");
+    term.input(&format!("{RMX} attach other\r"));
+    term.expect("other-2");
+    term.input("\x02s");
+    term.expect("popup-2");
+    assert_eq!(rmx.run(&["ls"]), "g:0\t\nother:0\t\npopup:0\t\n");
+}
+
+#[test]
+fn terminals_share_a_session_and_the_one_typed_in_sets_its_size() {
+    let rmx = Rmx::new();
+    // Both may start the daemon, and the group.
+    let (mut a, mut b) = (rmx.attach("g"), rmx.attach("g"));
+    a.input("echo both-$((1+1))\r");
+    a.expect("both-2");
+    b.expect("both-2");
+    assert_eq!(rmx.run(&["ls"]), "g:0\t\n");
+
+    b.resize(100, 30);
+    b.input("until stty size | grep '30 100'; do sleep 0.1; done\r");
+    b.expect("30 100\r\n");
+    a.input("stty size\r");
+    a.expect("24 80\r\n");
+}
+
+#[test]
+fn packets_behind_an_attach_reach_the_session() {
+    let rmx = Rmx::new();
+    let _term = rmx.attach("g");
+    eventually(|| rmx.run(&["ls"]) == "g:0\t\n");
+
+    let mut conn = rmx.connect();
+    let addr = SessionAddr { group: "g", id: 0 };
+    conn.send(&ControlMessage::Attach {
+        place: Place::Session(addr),
+        size: Size::default(),
+        dir: Directory::Home,
+        env: b"",
+    })
+    .unwrap();
+    conn.send(&SessionMessage::Input(b"echo in-$((1+1))\r"))
+        .unwrap();
+    conn.flush().unwrap();
+    eventually(|| rmx.run(&["history", "g:0"]).contains("in-2"));
+}
+
+#[test]
+fn a_packet_out_of_place_is_answered_and_closes_its_connection() {
+    let rmx = Rmx::new();
+    let _term = rmx.attach("g");
+    eventually(|| rmx.run(&["ls"]) == "g:0\t\n");
+
+    let mut conn = rmx.connect();
+    conn.send(&SessionMessage::Pause).unwrap();
+    conn.flush().unwrap();
+    while conn.fill().unwrap() > 0 {}
+    let error = Error::Unsupported { packet_type: 0x13 };
+    let answer = daemon::ControlMessage::Error(error);
+    assert_eq!(conn.recv(), Ok(Some(answer)));
+    assert_eq!(rmx.run(&["ls"]), "g:0\t\n");
+}

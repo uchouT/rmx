@@ -7,6 +7,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+test = false
+doctest = false
+
 [features]
 default = ["vendored"]
 # Build the pinned libghostty-vt from source with Zig 0.17.x instead of
