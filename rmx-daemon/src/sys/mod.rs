@@ -14,11 +14,11 @@ mod os;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("rmx runs on Linux and macOS");
 
-pub(crate) use os::{cwd, open_master, watch_exit};
+pub use os::{cwd, open_master, watch_exit};
 
 /// Spawns `command` as the leader of a new kernel session whose controlling
 /// terminal is the command's stdin.
-pub(crate) fn spawn_on_terminal(mut command: Command) -> io::Result<Child> {
+pub fn spawn_on_terminal(mut command: Command) -> io::Result<Child> {
     let mut before_exec = os::before_exec();
     // SAFETY: the closure runs in the forked child of a multithreaded
     // process, where only async-signal-safe functions may be called. It

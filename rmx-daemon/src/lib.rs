@@ -21,9 +21,11 @@ use std::path::PathBuf;
 use mio::net::UnixListener;
 use rustix::fs::FlockOperation;
 
+const SOCKET: &str = "rmx.sock";
+
 /// Where clients reach the daemon.
 pub fn socket_path() -> io::Result<PathBuf> {
-    Ok(runtime_dir()?.join("rmx.sock"))
+    Ok(runtime_dir()?.join(SOCKET))
 }
 
 /// Runs the daemon until its last session ends. Returns at once if another
@@ -38,8 +40,6 @@ pub fn run() -> io::Result<()> {
     let _ = rustix::process::setsid();
     std::env::set_current_dir("/")?;
 
-    // Held for as long as the daemon lives, it makes the daemon the only one
-    // and the socket file its own.
     let lock = File::options()
         .append(true)
         .create(true)
@@ -48,7 +48,7 @@ pub fn run() -> io::Result<()> {
     if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
         return Ok(());
     }
-    let socket = dir.join("rmx.sock");
+    let socket = dir.join(SOCKET);
     let _ = fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
 
@@ -59,7 +59,6 @@ pub fn run() -> io::Result<()> {
     result
 }
 
-/// A directory only the user can enter.
 fn runtime_dir() -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(dir.into());

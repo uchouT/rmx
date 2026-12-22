@@ -2,18 +2,30 @@
 # rmx-select: picks a session with fzf, previewing its screen, and attaches
 # to it. As a popup (RMX_POPUP=rmx-select), or inside a session, that has the
 # client switch. It starts on the session it runs in. Enter opens the session
-# picked; ctrl-n opens a new session in the group typed. Needs fzf 0.38 or
-# later.
+# picked, or the one used last of a group picked; ctrl-n opens a new session in
+# the group typed. Needs fzf 0.38 or later.
 
 export RMX="${RMX:-rmx}"
-sessions=$("$RMX" ls) || exit
+sessions=$("$RMX" ls --tree) || exit
 # rmx ls marks the session this runs in.
 here=$(printf '%s\n' "$sessions" | awk -F '\t' '$3 == "*" { print NR }')
 
-printf '%s' "$sessions" | fzf --reverse --delimiter='\t' --prompt='rmx> ' \
+# What to attach to goes in front of each line, where fzf does not show it, and
+# behind it, too far right to be seen, where typing finds it: a session's line
+# does not name its group.
+printf '%s' "$sessions" | awk -F '\t' '
+    {
+        target = $1
+        if (sub(/^(├|└)── /, "", target)) target = group ":" target
+        else group = target
+        printf "%s\t%s%999s%s\n", target, $0, "", target
+    }' |
+    fzf --reverse --delimiter='\t' --with-nth=2.. --prompt='rmx> ' \
+    --exact --no-sort --no-hscroll --ellipsis='' \
     --header='enter: open · ctrl-n: new session in the group typed' \
-    --preview='"$RMX" history --vt --screen {1}' \
+    --preview='"$RMX" history --vt --screen {1} 2>/dev/null' \
     --preview-window=down,70%,follow \
     --bind="load:pos(${here:-1})" \
+    --bind=change:first \
     --bind='enter:become("$RMX" attach {1})' \
     --bind='ctrl-n:become("$RMX" attach {q}:+)'

@@ -7,16 +7,14 @@
 //! that worked: if it did not, the terminal stays where it is. What the user
 //! types meanwhile waits, and goes where the terminal ends up.
 
-use alloc::borrow::ToOwned as _;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use rmx_proto::client::{ControlMessage, Directory, SessionMessage, Size};
 use rmx_proto::daemon::{self, Exit, SessionInfo};
 use rmx_proto::{MAX_PAYLOAD, Place, SessionAddr};
 
-use crate::push;
 use crate::terminal::Input;
+use crate::{Addr, push};
 
 /// One of the client's connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,23 +27,22 @@ pub enum Link {
 
 /// A terminal, through any number of sessions.
 pub struct Client {
-    /// The size of the client's terminal.
     size: Size,
     /// What a session the client starts is started with: `KEY=VALUE`
     /// entries, each followed by a 0 byte.
     env: Vec<u8>,
     /// The session the terminal is attached to, or was last.
-    current: Option<(String, u32)>,
+    current: Option<Addr>,
     /// How the current session ended. Its connection is closed.
     exit: Option<Exit>,
     /// The session's output is paused, while something else uses the
     /// terminal.
     paused: bool,
-    pending: Option<Pending>,
+    pending: Option<Attaching>,
 }
 
 /// The connection being attached.
-struct Pending {
+struct Attaching {
     /// The move which waits for the answer to a list; the attach goes out
     /// after it.
     moving: Option<Move>,
@@ -120,8 +117,7 @@ impl Client {
 
     /// The session the terminal is attached to, or was last.
     pub fn current(&self) -> Option<SessionAddr<'_>> {
-        let (group, id) = self.current.as_ref()?;
-        Some(SessionAddr { group, id: *id })
+        self.current.as_ref().map(Addr::borrow)
     }
 
     /// Attaches the terminal to the session at `place`, through a new
@@ -142,18 +138,17 @@ impl Client {
         if self.pending.is_some() || !self.attached() {
             return None;
         }
-        let (group, _) = self.current.clone()?;
+        let group = self.current.as_ref()?.group.clone();
         if to == Move::NewSession {
             return Some(self.move_to(Place::New(&group), None));
         }
         // Which session that is, only the daemon knows.
         let mut send = Vec::new();
         push(&mut send, &ControlMessage::List);
-        let (moving, size, typed) = (Some(to), self.size, Vec::new());
-        self.pending = Some(Pending {
-            moving,
-            size,
-            typed,
+        self.pending = Some(Attaching {
+            moving: Some(to),
+            size: self.size,
+            typed: Vec::new(),
         });
         Some(send)
     }
@@ -165,10 +160,12 @@ impl Client {
         let mut send = Vec::new();
         let attached = self.attached();
         match &mut self.pending {
-            Some(pending) => runs(bytes, |run, report| match report {
-                true if attached => push_run(&mut send, run, true),
-                true => {}
-                false => pending.typed.extend_from_slice(run),
+            Some(pending) => runs(bytes, |run, report| {
+                if !report {
+                    pending.typed.extend_from_slice(run);
+                } else if attached {
+                    push_run(&mut send, run, report);
+                }
             }),
             None if attached => push_typed(&mut send, bytes),
             None => {}
@@ -211,7 +208,7 @@ impl Client {
                 Err(_) => Step::End(End::Invalid),
             },
             Link::Pending => match rmx_proto::decode(packet) {
-                Ok(message) => self.pending(&mut send, message),
+                Ok(message) => self.process_pending(&mut send, message),
                 Err(_) => Step::End(End::Invalid),
             },
         };
@@ -236,7 +233,7 @@ impl Client {
             // Where the move leads decides.
             (true, _) | (false, None) => Step::Next,
             // On to the one of the group used last, if there is one.
-            (false, Some((group, _))) => Step::Connect(self.move_to(Place::Last(&group), None)),
+            (false, Some(addr)) => Step::Connect(self.move_to(Place::Last(&addr.group), None)),
         }
     }
 
@@ -251,8 +248,8 @@ impl Client {
     }
 
     /// Takes a packet of the pending connection; packets for it go to `send`.
-    fn pending(&mut self, send: &mut Vec<u8>, message: daemon::ControlMessage<'_>) -> Step {
-        let Some(&Pending {
+    fn process_pending(&mut self, send: &mut Vec<u8>, message: daemon::ControlMessage<'_>) -> Step {
+        let Some(&Attaching {
             moving, size: sent, ..
         }) = self.pending.as_ref()
         else {
@@ -271,7 +268,7 @@ impl Client {
             },
             daemon::ControlMessage::Attached { addr, .. } if moving.is_none() => {
                 let typed = self.pending.take().map(|p| p.typed).unwrap_or_default();
-                self.current = Some((addr.group.to_owned(), addr.id));
+                self.current = Some(addr.into());
                 self.exit = None;
                 self.paused = false;
                 // The terminal was resized while the attach was on its way.
@@ -323,7 +320,7 @@ impl Client {
     /// The session `to` leads to from the current one, going around at the
     /// ends; `None` if there is no other.
     fn neighbor<'s>(&self, sessions: &[SessionInfo<'s>], to: Move) -> Option<Place<'s>> {
-        let (group, id) = self.current.as_ref()?;
+        let Addr { group, id } = self.current.as_ref()?;
         let forward = matches!(to, Move::NextSession | Move::NextGroup);
         match to {
             Move::NextSession | Move::PreviousSession => {
@@ -358,7 +355,7 @@ impl Client {
         let current = self.current.clone();
         let dir = match (dir, &current) {
             (Some(path), _) => Directory::Path(path),
-            (None, Some((group, id))) => Directory::Of(SessionAddr { group, id: *id }),
+            (None, Some(addr)) => Directory::Of(addr.borrow()),
             (None, None) => Directory::Home,
         };
         let (size, env) = (self.size, &self.env);
@@ -373,9 +370,8 @@ impl Client {
         );
         // A move which waited for a list keeps what was typed.
         let typed = self.pending.take().map(|p| p.typed).unwrap_or_default();
-        let moving = None;
-        self.pending = Some(Pending {
-            moving,
+        self.pending = Some(Attaching {
+            moving: None,
             size,
             typed,
         });
@@ -405,9 +401,10 @@ fn runs(bytes: &[u8], mut f: impl FnMut(&[u8], bool)) {
 
 fn push_run(send: &mut Vec<u8>, bytes: &[u8], report: bool) {
     for chunk in bytes.chunks(MAX_PAYLOAD) {
-        let message = match report {
-            true => SessionMessage::Report(chunk),
-            false => SessionMessage::Input(chunk),
+        let message = if report {
+            SessionMessage::Report(chunk)
+        } else {
+            SessionMessage::Input(chunk)
         };
         push(send, &message);
     }

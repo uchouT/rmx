@@ -15,7 +15,7 @@ use rustix::termios::Winsize;
 
 use crate::sys;
 
-pub(crate) struct Pty {
+pub struct Pty {
     pub master: OwnedFd,
     pub child: Child,
     /// Becomes readable when `child` has exited.
@@ -94,7 +94,7 @@ impl Pty {
     }
 }
 
-pub(crate) fn resize(master: &OwnedFd, size: Size) -> io::Result<()> {
+pub fn resize(master: &OwnedFd, size: Size) -> io::Result<()> {
     let winsize = Winsize {
         ws_col: size.cols,
         ws_row: size.rows,

@@ -85,8 +85,10 @@ impl Control {
             Ok(message) => message,
             Err(e) => {
                 push(&mut send, &daemon::ControlMessage::Error(e.into()));
-                let then = Step::Close;
-                return Outcome { send, then };
+                return Outcome {
+                    send,
+                    then: Step::Close,
+                };
             }
         };
         let answer = match message {
@@ -103,8 +105,10 @@ impl Control {
             | ControlMessage::History { addr, .. }
             | ControlMessage::Switch { addr, .. } => match self.entry(addr) {
                 Ok(_) => {
-                    let then = Step::Visit { addr };
-                    return Outcome { send, then };
+                    return Outcome {
+                        send,
+                        then: Step::Visit { addr },
+                    };
                 }
                 Err(error) => daemon::ControlMessage::Error(error),
             },
@@ -119,8 +123,10 @@ impl Control {
             },
         };
         push(&mut send, &answer);
-        let then = Step::Next;
-        Outcome { send, then }
+        Outcome {
+            send,
+            then: Step::Next,
+        }
     }
 
     /// A session ended, or could not be started. A group goes with its last
@@ -158,10 +164,9 @@ impl Control {
         let clock = self.clock;
         let entry = self.entry(addr)?;
         entry.used = clock;
-        let name = &entry.name;
         Ok(Step::Attach {
             addr,
-            name,
+            name: &entry.name,
             size,
             start,
         })
@@ -172,11 +177,13 @@ impl Control {
         let sessions = self.groups.entry(group.to_owned()).or_default();
         let last = sessions.keys().next_back();
         let id = last.map_or(0, |last| last + 1);
-        let entry = Entry {
-            name: String::new(),
-            used: 0,
-        };
-        sessions.insert(id, entry);
+        sessions.insert(
+            id,
+            Entry {
+                name: String::new(),
+                used: 0,
+            },
+        );
         SessionAddr { group, id }
     }
 

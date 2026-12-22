@@ -7,6 +7,9 @@
 //! to is its return value: the packets to send, already encoded, and the one
 //! thing the caller does next. The caller owns the sockets, the PTY and the
 //! terminal, and only carries that out.
+//!
+//! [`Conn`], behind the `std` feature, is the one thing here which reads and
+//! writes: packets over a stream the caller brings.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -20,15 +23,50 @@ pub mod control;
 pub mod session;
 pub mod terminal;
 
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
-use rmx_proto::{EncodeError, MAX_PAYLOAD, Packet, daemon};
+use rmx_proto::{EncodeError, MAX_PAYLOAD, Packet, SessionAddr, daemon};
 
 pub use self::client::Client;
 #[cfg(feature = "std")]
 pub use self::conn::Conn;
 pub use self::control::Control;
 pub use self::session::{ConnId, Session, Vt};
+
+/// A session's address, kept: a [`SessionAddr`] borrows from its packet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Addr {
+    pub group: String,
+    pub id: u32,
+}
+
+impl Addr {
+    pub fn borrow(&self) -> SessionAddr<'_> {
+        SessionAddr {
+            group: &self.group,
+            id: self.id,
+        }
+    }
+}
+
+impl From<SessionAddr<'_>> for Addr {
+    fn from(addr: SessionAddr<'_>) -> Self {
+        Self {
+            group: addr.group.to_owned(),
+            id: addr.id,
+        }
+    }
+}
+
+/// As the command line writes it: `group:id`.
+impl fmt::Display for Addr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.group, self.id)
+    }
+}
 
 /// Appends `packet` to `out`, encoded; nothing if it cannot be.
 fn append<'a>(out: &mut Vec<u8>, packet: &impl Packet<'a>) -> Result<(), EncodeError> {

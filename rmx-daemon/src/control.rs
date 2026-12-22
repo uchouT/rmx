@@ -11,15 +11,15 @@ use std::time::Duration;
 
 use mio::net::UnixListener;
 use mio::{Events, Interest, Poll, Token};
-use rmx_core::Conn;
 use rmx_core::control::{Outcome, Start, Step};
+use rmx_core::{Addr, Conn};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::{Directory, Size};
 use rmx_proto::daemon::{self, Error};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook_mio::v1_0::Signals;
 
-use crate::session::{self, ClientConn, Command, Control, Event, Handle, Mailbox};
+use crate::session::{self, ClientConn, Command, Event, Handle, Mailbox};
 use crate::sys;
 
 const LISTENER: Token = Token(0);
@@ -32,12 +32,12 @@ const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
 const IDLE: Duration = Duration::from_secs(5);
 
 /// The sessions' threads, by address.
-type Sessions = HashMap<(String, u32), Handle>;
+type Sessions = HashMap<Addr, Handle>;
 
 /// Runs until the last session has ended.
-pub(crate) fn run(mut listener: UnixListener) -> io::Result<()> {
+pub fn run(mut listener: UnixListener) -> io::Result<()> {
     let poll = Poll::new()?;
-    let (control, session_events) = Mailbox::new(poll.registry(), WAKE)?;
+    let (mailbox, session_events) = Mailbox::new(poll.registry(), WAKE)?;
     let mut signals = Signals::new([SIGTERM, SIGINT])?;
     poll.registry()
         .register(&mut listener, LISTENER, Interest::READABLE)?;
@@ -48,7 +48,7 @@ pub(crate) fn run(mut listener: UnixListener) -> io::Result<()> {
         poll,
         listener,
         session_events,
-        control,
+        mailbox,
         state: rmx_core::Control::default(),
         sessions: Sessions::new(),
         ending: Vec::new(),
@@ -91,7 +91,8 @@ struct Daemon {
     poll: Poll,
     listener: UnixListener,
     session_events: Receiver<Event>,
-    control: Control,
+    /// How the sessions reach this thread; each gets a copy.
+    mailbox: Mailbox<Event>,
     state: rmx_core::Control,
     sessions: Sessions,
     /// The threads of sessions which ended, while they see their clients
@@ -111,10 +112,10 @@ struct ControlConn {
 /// A session a connection goes to, and what for.
 enum Away {
     /// For the request at the head of the connection.
-    Visit((String, u32)),
+    Visit(Addr),
     /// For good, as a session connection whose terminal has `size`.
     Attach {
-        addr: (String, u32),
+        addr: Addr,
         name: String,
         size: Size,
     },
@@ -137,8 +138,13 @@ impl Daemon {
             .register(conn.stream_mut(), token, BOTH)
             .is_ok()
         {
-            let closing = false;
-            self.conns.insert(token, ControlConn { conn, closing });
+            self.conns.insert(
+                token,
+                ControlConn {
+                    conn,
+                    closing: false,
+                },
+            );
             // A connection which a session gave back may have come with
             // packets.
             self.serve(token);
@@ -151,9 +157,9 @@ impl Daemon {
         while let Ok(event) = self.session_events.try_recv() {
             match event {
                 Event::Returned { conn } => self.adopt(conn),
-                Event::Exited { group, id } => {
-                    self.state.exited(SessionAddr { group: &group, id });
-                    if let Some(handle) = self.sessions.remove(&(group, id)) {
+                Event::Exited(addr) => {
+                    self.state.exited(addr.borrow());
+                    if let Some(handle) = self.sessions.remove(&addr) {
                         self.ending.retain(|thread| !thread.is_finished());
                         self.ending.push(handle.thread);
                     }
@@ -193,7 +199,7 @@ impl Daemon {
             let Self {
                 state,
                 sessions,
-                control,
+                mailbox,
                 ..
             } = &mut *self;
             let Outcome { send, then } = state.process(packet);
@@ -203,27 +209,30 @@ impl Daemon {
                     client.closing = true;
                     None
                 }
-                Step::Visit { addr } => Some(Away::Visit((addr.group.to_owned(), addr.id))),
+                Step::Visit { addr } => Some(Away::Visit(addr.into())),
                 Step::Attach {
                     addr,
                     name,
                     size,
                     start,
                 } => {
-                    let (group, id, name) = (addr.group.to_owned(), addr.id, name.to_owned());
+                    let (kept, name) = (Addr::from(addr), name.to_owned());
                     let started = match start {
-                        Some(start) => start_session(sessions, control, addr, size, start),
+                        Some(start) => start_session(sessions, mailbox, addr, size, start),
                         None => Ok(()),
                     };
                     if let Err(errno) = started {
-                        state.exited(SessionAddr { group: &group, id });
+                        state.exited(kept.borrow());
                         client.conn.skip();
                         let error = daemon::ControlMessage::Error(Error::Spawn { errno });
                         let _ = client.conn.send(&error);
                         continue;
                     }
-                    let addr = (group, id);
-                    Some(Away::Attach { addr, name, size })
+                    Some(Away::Attach {
+                        addr: kept,
+                        name,
+                        size,
+                    })
                 }
             };
             let Some(away) = away else {
@@ -285,7 +294,7 @@ impl Daemon {
 /// it could not be started.
 fn start_session(
     sessions: &mut Sessions,
-    control: &Control,
+    mailbox: &Mailbox<Event>,
     addr: SessionAddr<'_>,
     size: Size,
     start: Start<'_>,
@@ -295,12 +304,12 @@ fn start_session(
         Directory::Path(path) => Some(PathBuf::from(path)),
         // Where that session's shell is.
         Directory::Of(of) => sessions
-            .get(&(of.group.to_owned(), of.id))
+            .get(&of.into())
             .and_then(|handle| sys::cwd(handle.pid)),
     };
-    match session::spawn(addr, size, dir.as_deref(), start.env, control.clone()) {
+    match session::spawn(addr, size, dir.as_deref(), start.env, mailbox.clone()) {
         Ok(handle) => {
-            sessions.insert((addr.group.to_owned(), addr.id), handle);
+            sessions.insert(addr.into(), handle);
             Ok(())
         }
         Err(e) => {

@@ -74,6 +74,8 @@ pub enum Error {
     Unsupported { packet_type: u8 },
     #[error("no terminal is attached to the session")]
     NoClient,
+    #[error("the session's process is not reading; its input is full")]
+    Full,
 }
 
 /// How a daemon answers a packet it could not decode.
@@ -125,7 +127,9 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Sessions(sessions) => {
                 // As for strings, a count beyond `u32` cannot fit a packet.
                 w.u32(sessions.len() as u32);
-                sessions.iter().for_each(|session| session.write(w));
+                for session in sessions {
+                    session.write(w);
+                }
             }
             Self::Ok => {}
             Self::Error(error) => error.write(w),
@@ -222,6 +226,7 @@ impl Error {
     const SPAWN: u8 = 4;
     const UNSUPPORTED: u8 = 5;
     const NO_CLIENT: u8 = 6;
+    const FULL: u8 = 7;
 
     fn write(&self, w: &mut Writer<'_>) {
         let (code, detail) = match *self {
@@ -232,6 +237,7 @@ impl Error {
             Self::Spawn { errno } => (Self::SPAWN, errno),
             Self::Unsupported { packet_type } => (Self::UNSUPPORTED, packet_type.into()),
             Self::NoClient => (Self::NO_CLIENT, 0),
+            Self::Full => (Self::FULL, 0),
         };
         w.u8(code);
         w.i32(detail);
@@ -246,9 +252,11 @@ impl Error {
             Self::INVALID => Self::Invalid,
             Self::SPAWN => Self::Spawn { errno: detail },
             Self::UNSUPPORTED => Self::Unsupported {
-                packet_type: detail as u8,
+                packet_type: u8::try_from(detail)
+                    .map_err(|_| DecodeError::Malformed("no such packet type"))?,
             },
             Self::NO_CLIENT => Self::NoClient,
+            Self::FULL => Self::Full,
             _ => return Err(DecodeError::Malformed("unknown error code")),
         })
     }

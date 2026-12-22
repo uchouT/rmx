@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmx_core::Conn;
+use rmx_proto::client::ControlMessage;
 use rmx_proto::daemon;
 
 pub type DaemonConn = Conn<UnixStream>;
@@ -54,9 +55,21 @@ pub fn reply(conn: &mut DaemonConn) -> Result<daemon::ControlMessage<'_>> {
     conn.recv()?.context("the daemon sent nothing")
 }
 
+/// Sends the requests in one go, and fails with the first which did not
+/// work.
+pub fn request(requests: &[ControlMessage<'_>]) -> Result<()> {
+    let Some(mut conn) = connect()? else {
+        bail!("no sessions")
+    };
+    for request in requests {
+        conn.send(request)?;
+    }
+    requests.iter().try_for_each(|_| check(&mut conn))
+}
+
 /// Waits for the answer to a packet which says no more than whether it
 /// worked, and fails if it did not.
-pub fn check(conn: &mut DaemonConn) -> Result<()> {
+fn check(conn: &mut DaemonConn) -> Result<()> {
     match reply(conn)? {
         daemon::ControlMessage::Ok => Ok(()),
         daemon::ControlMessage::Error(error) => Err(error.into()),

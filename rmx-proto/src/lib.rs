@@ -25,7 +25,7 @@ use self::codec::Codec;
 use self::cursor::{Reader, Writer, str_size};
 
 /// The protocol version, sent in every packet.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 1;
 
 /// A session: its group and its id within the group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

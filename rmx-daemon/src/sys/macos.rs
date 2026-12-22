@@ -1,5 +1,3 @@
-//! macOS.
-
 use std::ffi::{OsString, c_int};
 use std::io;
 use std::mem::MaybeUninit;
@@ -24,7 +22,7 @@ const MAX_FDS: u64 = 1 << 20;
 ///
 /// `posix_openpt` cannot make it close-on-exec at once; a child which
 /// another thread forks in between does not keep it, see [`before_exec`].
-pub(crate) fn open_master() -> io::Result<OwnedFd> {
+pub fn open_master() -> io::Result<OwnedFd> {
     let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
     rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
     Ok(master)
@@ -32,7 +30,7 @@ pub(crate) fn open_master() -> io::Result<OwnedFd> {
 
 /// A descriptor which becomes readable when `child` has exited: a kqueue
 /// which watches for that.
-pub(crate) fn watch_exit(child: &Child) -> io::Result<OwnedFd> {
+pub fn watch_exit(child: &Child) -> io::Result<OwnedFd> {
     let queue = rustix::event::kqueue::kqueue()?;
     let pid = Pid::from_child(child);
     let exit = EventFilter::Proc {
@@ -69,7 +67,7 @@ fn kevent(queue: &OwnedFd, event: Event) -> rustix::io::Result<()> {
 }
 
 /// The working directory of process `pid`.
-pub(crate) fn cwd(pid: u32) -> Option<PathBuf> {
+pub fn cwd(pid: u32) -> Option<PathBuf> {
     let pid = c_int::try_from(pid).ok()?;
     let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
     let size = c_int::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
@@ -98,7 +96,7 @@ pub(crate) fn cwd(pid: u32) -> Option<PathBuf> {
 /// the session's process: a client's socket, or another session's PTY. So
 /// the child marks every descriptor past stderr itself. std's own, by which
 /// it learns of a failed exec, is close-on-exec already.
-pub(super) fn before_exec() -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+pub fn before_exec() -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
     // Taken before the fork; a descriptor's number is below the limit.
     let limit = rustix::process::getrlimit(Resource::Nofile).current;
     let limit = limit.map_or(MAX_FDS, |limit| limit.min(MAX_FDS));

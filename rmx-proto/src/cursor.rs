@@ -9,11 +9,11 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Self {
         Self { buf }
     }
 
-    pub(crate) fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.buf.len()
     }
 
@@ -71,11 +71,11 @@ pub struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+    pub fn new(buf: &'a mut [u8]) -> Self {
         Self { buf }
     }
 
-    pub(crate) fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.buf.len()
     }
 
@@ -110,6 +110,6 @@ impl<'a> Writer<'a> {
 }
 
 /// Encoded size of a string.
-pub(crate) const fn str_size(value: &str) -> usize {
+pub const fn str_size(value: &str) -> usize {
     4 + value.len()
 }

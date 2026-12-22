@@ -1,11 +1,9 @@
-//! Popups: programs which borrow the client's terminal for a moment, to let
-//! the user pick a session. The session the client is attached to does not
-//! take part and does not notice.
+//! Popups: programs which borrow the client's terminal for a moment.
 //!
 //! A popup is the shell command in `RMX_POPUP`; rmx has none of its own. It
-//! asks the client to switch by writing `switch <target>` and a newline to
-//! the file descriptor named by `RMX_RESULT_FD`, which is all `rmx attach`
-//! does in a popup.
+//! is given the path of this `rmx` in `RMX`, and asks the client to switch by
+//! writing `switch <target>` and a newline to the file descriptor named by
+//! `RMX_RESULT_FD`, which is all `rmx attach` does in a popup.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};

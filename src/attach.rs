@@ -20,7 +20,7 @@ use signal_hook_mio::v1_0::Signals;
 use crate::daemon::DaemonConn;
 use crate::popup;
 use crate::prefix::{Event, Prefix};
-use crate::target::{Session, Target};
+use crate::target::{Target, Which};
 use crate::tty::Tty;
 
 const STDIN: Token = Token(0);
@@ -96,7 +96,7 @@ pub fn run(target: Target) -> Result<()> {
 fn switch(current: &Target, target: &Target) -> Result<()> {
     let addr = current.addr()?;
     let place = target.place();
-    crate::request(&[ControlMessage::Switch { addr, place }])
+    crate::daemon::request(&[ControlMessage::Switch { addr, place }])
 }
 
 /// How being attached ends: by the user, or for the reason the client gives.
@@ -136,7 +136,7 @@ impl Attached {
         // An existing session implies a running daemon; anything else may be
         // what starts one.
         let conn = match target.session {
-            Session::Id(_) => crate::daemon::connect()?.context("no sessions")?,
+            Which::Id(_) => crate::daemon::connect()?.context("no sessions")?,
             _ => crate::daemon::connect_or_start()?,
         };
         let mut client = rmx_core::Client::new(tty.size()?, client_env());

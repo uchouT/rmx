@@ -190,6 +190,10 @@ fn csi(rest: &[u8]) -> (Input, usize) {
 /// `code[:alternates] [; modifiers[:event]] ...`, as xterm and the kitty
 /// keyboard protocol have it.
 fn key(params: &[u8], end: u8) -> Input {
+    const RELEASE: u32 = 3;
+    const MODIFIER_KEYS: core::ops::RangeInclusive<u32> = 57441..=57454;
+    const LOCKS: u8 = 0b1100_0000;
+
     let mut fields = params.split(|&b| b == b';');
     let mut field = || {
         let mut subfields = fields.next().unwrap_or_default().split(|&b| b == b':');
@@ -202,11 +206,6 @@ fn key(params: &[u8], end: u8) -> Input {
     let (Some((code, _)), Some((modifiers, event))) = (field(), field()) else {
         return Input::Action;
     };
-
-    const RELEASE: u32 = 3;
-    const MODIFIER_KEYS: core::ops::RangeInclusive<u32> = 57441..=57454;
-    const LOCKS: u8 = 0b1100_0000;
-
     if event == RELEASE || MODIFIER_KEYS.contains(&code) {
         return Input::Report;
     }

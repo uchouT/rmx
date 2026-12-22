@@ -1,16 +1,14 @@
 //! A session's side: its terminal, its session connections, and the requests
 //! about it.
 
-use alloc::borrow::ToOwned as _;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use rmx_proto::client::{ControlMessage, Format, SessionMessage, Size};
 use rmx_proto::daemon::{self, Error, Exit};
 use rmx_proto::{MAX_PAYLOAD, SessionAddr};
 
-use crate::{push, push_output};
+use crate::{Addr, push, push_output};
 
 /// A connection with more than this queued stops receiving output until it
 /// has caught up.
@@ -37,12 +35,11 @@ pub struct ConnId(pub usize);
 /// The terminal of a session and its session connections: which of them
 /// receive output, and whose terminal size the PTY follows.
 pub struct Session<V> {
-    group: String,
-    id: u32,
+    addr: Addr,
     vt: V,
     /// The size of the PTY, and of `vt`.
     size: Size,
-    conns: BTreeMap<ConnId, Conn>,
+    conns: BTreeMap<ConnId, ConnState>,
     leader: Option<ConnId>,
     next_id: usize,
     /// Input the PTY has not taken yet.
@@ -50,7 +47,7 @@ pub struct Session<V> {
 }
 
 /// A session connection, as the session sees it.
-struct Conn {
+struct ConnState {
     /// The size of its terminal.
     size: Size,
     flow: Flow,
@@ -99,8 +96,7 @@ impl<V: Vt> Session<V> {
     /// A session without connections. `vt` and the PTY have `size`.
     pub fn new(addr: SessionAddr<'_>, vt: V, size: Size) -> Self {
         Self {
-            group: addr.group.to_owned(),
-            id: addr.id,
+            addr: addr.into(),
             vt,
             size,
             conns: BTreeMap::new(),
@@ -116,22 +112,19 @@ impl<V: Vt> Session<V> {
     pub fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome) {
         let id = ConnId(self.next_id);
         self.next_id += 1;
-        let flow = Flow::Live;
-        self.conns.insert(id, Conn { size, flow });
+        self.conns.insert(
+            id,
+            ConnState {
+                size,
+                flow: Flow::Live,
+            },
+        );
         self.leader.get_or_insert(id);
 
-        let addr = SessionAddr {
-            group: &self.group,
-            id: self.id,
-        };
-        let mut attached = Vec::new();
-        push(
-            &mut attached,
-            &daemon::ControlMessage::Attached { addr, name },
-        );
-        let mut outcome = self.restore();
-        outcome.send.splice(..0, attached);
-        (id, outcome)
+        let addr = self.addr.borrow();
+        let mut send = Vec::new();
+        push(&mut send, &daemon::ControlMessage::Attached { addr, name });
+        (id, self.restore(send))
     }
 
     /// Takes the next packet of session connection `id`.
@@ -144,10 +137,9 @@ impl<V: Vt> Session<V> {
             Err(e) => {
                 let mut send = Vec::new();
                 push(&mut send, &daemon::SessionMessage::Error(e.into()));
-                let close = true;
                 return Outcome {
                     send,
-                    close,
+                    close: true,
                     ..Outcome::default()
                 };
             }
@@ -195,7 +187,7 @@ impl<V: Vt> Session<V> {
                     conn.size = size;
                     conn.flow = Flow::Live;
                 }
-                self.restore()
+                self.restore(Vec::new())
             }
         }
     }
@@ -210,8 +202,11 @@ impl<V: Vt> Session<V> {
                 Step::Kill
             }
             Ok(ControlMessage::Send { bytes, .. }) => {
-                self.write(bytes);
-                push(&mut send, &daemon::ControlMessage::Ok);
+                if self.write(bytes) {
+                    push(&mut send, &daemon::ControlMessage::Ok);
+                } else {
+                    push(&mut send, &daemon::ControlMessage::Error(Error::Full));
+                }
                 Step::Next
             }
             Ok(ControlMessage::History {
@@ -287,7 +282,7 @@ impl<V: Vt> Session<V> {
             Flow::Live if backlog > MAX_BACKLOG => conn.flow = Flow::Lagging,
             Flow::Lagging if backlog == 0 => {
                 conn.flow = Flow::Live;
-                return self.restore();
+                return self.restore(Vec::new());
             }
             _ => {}
         }
@@ -307,23 +302,26 @@ impl<V: Vt> Session<V> {
 
     /// The session's process has exited: what every connection is told
     /// before it is closed.
-    pub fn exited(&self, exit: Exit) -> Vec<u8> {
+    pub fn exited(exit: Exit) -> Vec<u8> {
         let mut send = Vec::new();
         push(&mut send, &daemon::SessionMessage::Exited(exit));
         send
     }
 
-    /// Queues bytes for the PTY.
-    fn write(&mut self, bytes: &[u8]) {
-        if self.input.len() + bytes.len() <= MAX_INPUT {
+    /// Queues bytes for the PTY, all of them or none; returns whether there
+    /// was room.
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        let room = self.input.len() + bytes.len() <= MAX_INPUT;
+        if room {
             self.input.extend_from_slice(bytes);
         }
+        room
     }
 
-    /// The screen, after giving the PTY the size the screen is taken at.
-    fn restore(&mut self) -> Outcome {
+    /// The screen, behind `send`, after giving the PTY the size the screen is
+    /// taken at.
+    fn restore(&mut self, mut send: Vec<u8>) -> Outcome {
         let resize = self.follow_leader();
-        let mut send = Vec::new();
         push_output(&mut send, &self.vt.snapshot());
         Outcome {
             send,

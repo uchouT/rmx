@@ -11,11 +11,12 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use rmx_proto::MAX_PACKET;
 use rmx_proto::client::{ControlMessage, Format};
-use rmx_proto::daemon::ControlMessage as Answer;
+use rmx_proto::daemon::{ControlMessage as Reply, SessionInfo};
+use rmx_proto::{MAX_PACKET, SessionAddr};
 
-use self::target::{Session, Target};
+use self::daemon::request;
+use self::target::Target;
 
 const USAGE: &str = include_str!("../usage.txt").trim_ascii_end();
 
@@ -32,19 +33,15 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
+    match args.as_slice() {
         ["a" | "attach", target] => attach::run(target.parse()?),
-        ["a" | "attach", group, "-n"] => attach::run(Target::new(group, Session::New)),
-        ["a" | "attach", group, "-s", id] => {
-            let id = id.parse().context("a session's id is a number")?;
-            attach::run(Target::new(group, Session::Id(id)))
-        }
-        ["ls" | "list"] => list(),
-        ["kill", target] => {
+        ["ls" | "list"] => list(false),
+        ["ls" | "list", "--tree"] => list(true),
+        ["k" | "kill", target] => {
             let target: Target = target.parse()?;
             request(&[ControlMessage::Kill(target.addr()?)])
         }
-        ["rename", target, name] => {
+        ["r" | "rename", target, name] => {
             let target: Target = target.parse()?;
             let addr = target.addr()?;
             request(&[ControlMessage::Rename { addr, name }])
@@ -55,35 +52,48 @@ fn run() -> Result<()> {
             input(&target.parse()?, &bytes)
         }
         ["send", target, text] => input(&target.parse()?, text.as_bytes()),
-        ["history", ref args @ ..] => history(args),
+        ["history", args @ ..] => history(args),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
         _ => bail!("{USAGE}"),
     }
 }
 
-fn list() -> Result<()> {
+fn list(tree: bool) -> Result<()> {
     let Some(mut conn) = daemon::connect()? else {
         return Ok(());
     };
     conn.send(&ControlMessage::List)?;
-    match daemon::reply(&mut conn)? {
-        Answer::Sessions(sessions) => {
-            // A third field marks the session this runs in.
-            let here = std::env::var("RMX_SESSION").ok();
-            for session in sessions {
-                let (addr, name) = (session.addr, session.name);
-                let addr = format!("{}:{}", addr.group, addr.id);
-                if here.as_ref() == Some(&addr) {
-                    println!("{addr}\t{name}\t*");
-                } else {
-                    println!("{addr}\t{name}");
-                }
-            }
-            Ok(())
+    let Reply::Sessions(sessions) = daemon::reply(&mut conn)? else {
+        bail!("unexpected reply");
+    };
+
+    let here = std::env::var("RMX_SESSION").unwrap_or_default();
+    // The name, and a mark on the session this runs in.
+    let about = |SessionInfo { addr, name }: &SessionInfo| {
+        let mark = if here == format!("{}:{}", addr.group, addr.id) {
+            "\t*"
+        } else {
+            ""
+        };
+        format!("{name}{mark}")
+    };
+    if !tree {
+        for session in &sessions {
+            let SessionAddr { group, id } = session.addr;
+            println!("{group}:{id}\t{}", about(session));
         }
-        reply => bail!("unexpected reply {reply:?}"),
+        return Ok(());
     }
+    for group in sessions.chunk_by(|a, b| a.addr.group == b.addr.group) {
+        println!("{}", group[0].addr.group);
+        for (i, session) in group.iter().enumerate() {
+            let last = i + 1 == group.len();
+            let branch = if last { "└──" } else { "├──" };
+            println!("{branch} {}\t{}", session.addr.id, about(session));
+        }
+    }
+    Ok(())
 }
 
 /// Writes bytes to a session's PTY, as the user's typing is.
@@ -135,13 +145,13 @@ fn history(args: &[&str]) -> Result<()> {
     conn.send(&history)?;
     loop {
         match daemon::reply(&mut conn)? {
-            Answer::Text(text) => {
+            Reply::Text(text) => {
                 if !print(text)? {
                     return Ok(());
                 }
             }
-            Answer::Ok => return Ok(()),
-            Answer::Error(error) => return Err(error.into()),
+            Reply::Ok => return Ok(()),
+            Reply::Error(error) => return Err(error.into()),
             reply => bail!("unexpected reply {reply:?}"),
         }
     }
@@ -156,16 +166,4 @@ fn print(bytes: &[u8]) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(e.into()),
     }
-}
-
-/// Sends the requests in one go, and fails with the first which did not
-/// work.
-fn request(requests: &[ControlMessage<'_>]) -> Result<()> {
-    let Some(mut conn) = daemon::connect()? else {
-        bail!("no sessions")
-    };
-    for request in requests {
-        conn.send(request)?;
-    }
-    requests.iter().try_for_each(|_| daemon::check(&mut conn))
 }

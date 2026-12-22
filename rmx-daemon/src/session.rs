@@ -17,7 +17,7 @@ use mio::net::UnixStream;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rmx_core::session::{Answer, Outcome, Step};
-use rmx_core::{Conn, ConnId};
+use rmx_core::{Addr, Conn, ConnId};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::Size;
 use rmx_proto::daemon::{self, Exit};
@@ -41,11 +41,11 @@ const HANGUP_GRACE: Duration = Duration::from_secs(2);
 /// How long connections get to take a session's last output.
 const FAREWELL: Duration = Duration::from_secs(1);
 
-pub(crate) type ClientConn = Conn<UnixStream>;
+pub type ClientConn = Conn<UnixStream>;
 type State = rmx_core::Session<Terminal>;
 
 /// What the control thread sends a session.
-pub(crate) enum Command {
+pub enum Command {
     /// A session connection of this session from now on, whose terminal has
     /// `size`. `name` is the session's display name.
     Attach {
@@ -59,19 +59,16 @@ pub(crate) enum Command {
 }
 
 /// What a session sends the control thread.
-pub(crate) enum Event {
+pub enum Event {
     /// A control connection whose request is answered.
     Returned { conn: ClientConn },
     /// The session is gone. Its session connections are told after this,
     /// so that one which moves on does not find it.
-    Exited { group: String, id: u32 },
+    Exited(Addr),
 }
 
-/// How a session reaches the control thread.
-pub(crate) type Control = Mailbox<Event>;
-
 /// How the control thread reaches a session.
-pub(crate) struct Handle {
+pub struct Handle {
     pub mailbox: Mailbox<Command>,
     /// The process of the session's shell.
     pub pid: u32,
@@ -80,7 +77,7 @@ pub(crate) struct Handle {
 
 /// The way into a thread: a channel, and a waker for the poll the thread
 /// waits on, so that it looks into the channel.
-pub(crate) struct Mailbox<T> {
+pub struct Mailbox<T> {
     sender: Sender<T>,
     waker: Arc<Waker>,
 }
@@ -106,26 +103,26 @@ impl<T> Mailbox<T> {
 
 impl<T> Clone for Mailbox<T> {
     fn clone(&self) -> Self {
-        let (sender, waker) = (self.sender.clone(), self.waker.clone());
-        Self { sender, waker }
+        Self {
+            sender: self.sender.clone(),
+            waker: self.waker.clone(),
+        }
     }
 }
 
 /// Starts a session's process, then the thread which runs the session. Once
 /// the process runs, the session's end is reported however it comes.
-pub(crate) fn spawn(
+pub fn spawn(
     addr: SessionAddr<'_>,
     size: Size,
     dir: Option<&Path>,
     env: &[u8],
-    control: Control,
+    control: Mailbox<Event>,
 ) -> io::Result<Handle> {
     let pty = Pty::spawn(addr, size, dir, env)?;
     let pid = pty.child.id();
-    // From here on, whatever fails, the session's end is reported.
     let ended = Ended {
-        group: addr.group.to_owned(),
-        id: addr.id,
+        addr: addr.into(),
         control,
         reported: Cell::new(false),
     };
@@ -133,14 +130,14 @@ pub(crate) fn spawn(
     let (mailbox, commands) = Mailbox::new(poll.registry(), WAKE)?;
 
     let thread = thread::Builder::new()
-        .name(format!("{}:{}", addr.group, addr.id))
+        .name(ended.addr.to_string())
         .spawn(
-            move || match Session::start(size, pty, poll, &commands, &ended) {
-                Ok(mut session) => {
-                    let exit = session.run();
-                    session.farewell(exit);
+            move || match Worker::start(size, pty, poll, &commands, &ended) {
+                Ok(mut worker) => {
+                    let exit = worker.run();
+                    worker.farewell(exit);
                 }
-                Err(e) => eprintln!("rmx: {}:{}: {e}", ended.group, ended.id),
+                Err(e) => eprintln!("rmx: {}: {e}", ended.addr),
             },
         )?;
     Ok(Handle {
@@ -153,9 +150,8 @@ pub(crate) fn spawn(
 /// How a session reaches the control thread, which is told that the session
 /// is gone when its thread ends, however it ends, if not before.
 struct Ended {
-    group: String,
-    id: u32,
-    control: Control,
+    addr: Addr,
+    control: Mailbox<Event>,
     reported: Cell<bool>,
 }
 
@@ -163,8 +159,7 @@ impl Ended {
     /// Tells the control thread that the session is gone, once.
     fn report(&self) {
         if !self.reported.replace(true) {
-            let (group, id) = (self.group.clone(), self.id);
-            let _ = self.control.post(Event::Exited { group, id });
+            let _ = self.control.post(Event::Exited(self.addr.clone()));
         }
     }
 }
@@ -175,7 +170,8 @@ impl Drop for Ended {
     }
 }
 
-struct Session<'a> {
+/// A session's thread, and all it owns.
+struct Worker<'a> {
     poll: Poll,
     commands: &'a Receiver<Command>,
     ended: &'a Ended,
@@ -195,7 +191,7 @@ struct Session<'a> {
     killed: bool,
 }
 
-impl<'a> Session<'a> {
+impl<'a> Worker<'a> {
     fn start(
         size: Size,
         pty: Pty,
@@ -203,10 +199,6 @@ impl<'a> Session<'a> {
         commands: &'a Receiver<Command>,
         ended: &'a Ended,
     ) -> io::Result<Self> {
-        let addr = SessionAddr {
-            group: &ended.group,
-            id: ended.id,
-        };
         let Pty {
             master,
             child,
@@ -231,7 +223,7 @@ impl<'a> Session<'a> {
             exited,
             more_output: false,
             chunk: vec![0; READ_CHUNK].into_boxed_slice(),
-            state: State::new(addr, terminal, size),
+            state: State::new(ended.addr.borrow(), terminal, size),
             conns: BTreeMap::new(),
             killed: false,
         })
@@ -246,7 +238,7 @@ impl<'a> Session<'a> {
             if let Err(e) = self.poll.poll(&mut events, timeout)
                 && e.kind() != ErrorKind::Interrupted
             {
-                eprintln!("rmx: {}:{}: poll: {e}", self.ended.group, self.ended.id);
+                eprintln!("rmx: {}: poll: {e}", self.ended.addr);
                 return self.kill();
             }
 
@@ -291,7 +283,6 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Takes in a session connection.
     fn attach(&mut self, mut conn: ClientConn, name: &str, size: Size) {
         let (id, Outcome { send, resize, .. }) = self.state.join(name, size);
         self.resize(resize);
@@ -386,7 +377,6 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Sends packets to a session connection.
     fn tell(&mut self, id: ConnId, send: &[u8]) {
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.send_raw(send);
@@ -468,7 +458,9 @@ impl<'a> Session<'a> {
                 gone.push(id);
             }
         }
-        gone.into_iter().for_each(|id| self.gone(id));
+        for id in gone {
+            self.gone(id);
+        }
     }
 
     fn write_input(&mut self) {
@@ -530,7 +522,7 @@ impl<'a> Session<'a> {
         // told must not be handed back to this session.
         self.ended.report();
         let deadline = Instant::now() + FAREWELL;
-        let exited = self.state.exited(exit);
+        let exited = State::exited(exit);
         for mut conn in std::mem::take(&mut self.conns).into_values() {
             conn.send_raw(&exited);
             while let Ok(false) = conn.flush() {

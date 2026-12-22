@@ -13,9 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   first session and exits with the last
 - Groups: `rmx attach <group>` attaches to the group's last used session, and
   starts the group if it does not exist
-- `rmx attach <group> -s <id>`, `-n` — attach to a given session, or a new one
+- `rmx attach <group>:<id>`, `<group>:+` — attach to a given session, or a new
+  one
 - `rmx ls`, `rmx kill`, `rmx rename`; inside a session or a popup, `rmx ls`
-  marks the session with `*`
+  marks the session with `*`, and `rmx ls --tree` draws the sessions below
+  their groups
 - `rmx history` prints a session's scrollback and screen as plain text, or
   with their styles with `--vt`; `--screen` and `--scrollback <lines>` limit
   how much
