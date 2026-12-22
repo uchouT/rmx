@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
+
+# libghostty-vt is unpacked and built below `target`, where its build asks git
+# for a version and finds this repository: on a commit which carries a tag of
+# rmx, it fails. Git is not to look above the build for a repository.
+[env]
+GIT_CEILING_DIRECTORIES = { value = "", relative = true }
