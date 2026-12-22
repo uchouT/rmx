@@ -112,8 +112,14 @@ other sessions go on.
 
 ### Continuous integration
 
-**Architecture Invariant**: CI runs `cargo xtask ci` and nothing more. What
-passes on a developer's machine passes there.
+**Architecture Invariant**: CI runs `cargo xtask ci` in `nix develop` and
+nothing more. [`flake.lock`](./flake.lock) pins the compilers and tools, so
+what passes on a developer's machine passes there. `nix flake update` moves
+them on.
+
+Releases are built with the same tools. For Linux, `cargo zigbuild` links with
+the pinned Zig: a plain build in `nix develop` runs only where its Nix store
+is.
 
 ### Testing
 
@@ -132,9 +138,9 @@ cargo test cli::          # one module
 
 `oracle.rs` there has what holds for any bytes. [`tests/fuzz`](./tests/fuzz)
 runs it on random ones; bytes it finds become one more call of the oracle in
-`tests/it`. It takes a nightly compiler and `cargo install cargo-fuzz`, and is
-not part of CI:
+`tests/it`. It is not part of CI. The crates it covers have no `unsafe`, so it
+goes without a sanitizer, which would take a nightly compiler:
 
 ```sh
-cargo +nightly fuzz run packet --fuzz-dir tests/fuzz    # or stream, input
+cargo fuzz run -s none packet --fuzz-dir tests/fuzz    # or stream, input
 ```

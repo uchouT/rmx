@@ -27,28 +27,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux: static, for any distribution.
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, tool: cargo-zigbuild }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, tool: cargo-zigbuild }
+          # Not on x86_64: libghostty-vt would be built for the runner's glibc.
+          - { target: x86_64-unknown-linux-gnu.2.17, os: ubuntu-24.04-arm, tool: cargo-zigbuild }
+          - { target: aarch64-unknown-linux-gnu.2.17, os: ubuntu-latest, tool: cargo-zigbuild }
+          - { target: aarch64-apple-darwin, os: macos-latest, tool: cargo }
+          - { target: x86_64-apple-darwin, os: macos-latest, tool: cargo }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      # libghostty-vt is built from source with Zig, for the target as well.
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - uses: taiki-e/setup-cross-toolchain-action@v1
-        with:
-          target: ${{ matrix.target }}
-        if: runner.os == 'Linux'
+      - uses: cachix/install-nix-action@v32
+      # The tools of `nix develop`, for the steps which follow.
+      - run: nix develop -c bash -c 'echo "$PATH" >> "$GITHUB_PATH"'
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: rmx
           target: ${{ matrix.target }}
+          build-tool: ${{ matrix.tool }}
           tar: unix
           include: LICENSE,CHANGELOG.md,README.md,rmx-select
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          # The system's: the one of Nix links to libraries in its store.
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: /usr/bin/cc
+          CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER: /usr/bin/cc

@@ -7,7 +7,7 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
-# Not part of rmx's workspace: this needs a nightly compiler.
+# Not part of rmx's workspace: cargo-fuzz builds it with flags of its own.
 [workspace]
 
 [lib]

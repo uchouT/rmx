@@ -24,12 +24,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      # libghostty-vt is built from source with Zig.
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: cachix/install-nix-action@v32
       - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask ci
+        with:
+          cmd-format: nix develop -c {0}
+      - run: nix develop -c cargo xtask ci

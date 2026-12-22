@@ -55,11 +55,18 @@ and how `$RMX_PREFIX` names another prefix key than `ctrl-b`.
 ## Development
 
 rmx runs on Linux and macOS. Building it takes Rust and
-[Zig](https://ziglang.org/) 0.17, which builds libghostty-vt.
+[Zig](https://ziglang.org/) 0.17, which builds libghostty-vt:
 
 ```sh
-cargo xtask ci       # fmt, clippy and tests: what CI runs
 cargo install --path .
+```
+
+To work on it, [Nix](https://nixos.org/) brings these and the other tools, in
+the versions CI uses:
+
+```sh
+nix develop
+cargo xtask ci       # fmt, clippy and tests: what CI runs
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): what each crate is for, and what a

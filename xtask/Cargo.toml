@@ -11,7 +11,6 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-anyhow = "1.0.105"
 xshell = "0.2.7"
 
 [lints]
