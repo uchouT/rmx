@@ -191,9 +191,7 @@ impl Attached {
                     Received::Some => {}
                 }
             }
-            if let Some(done) = self.flush()? {
-                return Ok(done);
-            }
+            self.flush();
 
             match self
                 .poll
@@ -340,15 +338,15 @@ impl Attached {
         self.act(then)
     }
 
-    /// Writes what is queued on both connections.
-    fn flush(&mut self) -> Result<Option<Done>> {
+    /// Writes what is queued on both connections. One which fails is hung up,
+    /// but may still hold packets, such as how the session ended: reading it
+    /// comes to its end after those.
+    fn flush(&mut self) {
         for link in [Link::Session, Link::Pending] {
-            let failed = self.conn(link).is_some_and(|conn| conn.flush().is_err());
-            if failed && let Some(done) = self.hung_up(link)? {
-                return Ok(Some(done));
+            if let Some(conn) = self.conn(link) {
+                let _ = conn.flush();
             }
         }
-        Ok(None)
     }
 
     fn conn(&mut self, link: Link) -> Option<&mut DaemonConn> {
@@ -405,9 +403,7 @@ impl Attached {
         };
         let send = self.client.pause();
         self.queue(&send);
-        if let Some(done) = self.flush()? {
-            return Ok(Some(done));
-        }
+        self.flush();
         let picked = popup::run(&mut self.tty, &command, &current)?;
         // Signals the popup was sent arrived here as well. Only a resize is
         // the client's business.
