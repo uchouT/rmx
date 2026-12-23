@@ -81,7 +81,8 @@ impl Rmx {
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
-            .env("RMX_POPUP", "$RMX attach popup")
+            // Runs what is typed into it.
+            .env("RMX_POPUP", "printf 'popup> '; read -r line; eval $line")
             .env("HOME", self.dir.path())
             .env("XDG_RUNTIME_DIR", self.dir.path())
             .env("XDG_STATE_HOME", self.dir.path());

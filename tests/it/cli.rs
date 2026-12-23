@@ -73,8 +73,28 @@ fn attach_in_a_session_or_a_popup_moves_the_terminal() {
     term.input(&format!("{RMX} attach other\r"));
     term.expect("other-2");
     term.input("\x02s");
+    term.expect("popup> ");
+    term.input("$RMX attach popup\r");
     term.expect("popup-2");
-    assert_eq!(rmx.run(&["ls"]), "g:0\t\nother:0\t\npopup:0\t\n");
+    assert_eq!(
+        rmx.run(&["ls", "--tree"]),
+        "g\n└── g:0\t\nother\n└── other:0\t\npopup\n└── popup:0\t\n"
+    );
+}
+
+#[test]
+fn a_session_which_ends_under_a_popup_leads_to_the_next() {
+    let rmx = Rmx::new();
+    let mut term = rmx.attach("g");
+    term.input("echo here-$((1+1))\r");
+    term.expect("here-2");
+    term.input("\x02cecho there-$((1+1))\r");
+    term.expect("there-2");
+    term.input("\x02s");
+    term.expect("popup> ");
+    // Until the session is gone, and has said so.
+    term.input("$RMX kill g:1; while $RMX ls | grep g:1; do sleep 0.1; done\r");
+    term.expect("here-2");
 }
 
 #[test]

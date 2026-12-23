@@ -1,31 +1,79 @@
 #!/bin/sh
 # rmx-select: picks a session with fzf, previewing its screen, and attaches
 # to it. As a popup (RMX_POPUP=rmx-select), or inside a session, that has the
-# client switch. It starts on the session it runs in. Enter opens the session
-# picked, or the one used last of a group picked; ctrl-n opens a new session in
-# the group typed. Needs fzf 0.38 or later.
+# client switch. A group stands for the session used last in it.
+#
+# Sessions and groups are also made, renamed and ended here. What that takes is
+# asked for in fzf's prompt, and the prompt is how the script, which fzf runs
+# again for each key, knows what is being asked. Needs fzf 0.51 or later.
 
-export RMX="${RMX:-rmx}"
-sessions=$("$RMX" ls --tree) || exit
-# rmx ls marks the session this runs in.
-here=$(printf '%s\n' "$sessions" | awk -F '\t' '$3 == "*" { print NR }')
+export RMX="${RMX:-rmx}" SELECT="$0"
 
-# What to attach to goes in front of each line, where fzf does not show it, and
-# behind it, too far right to be seen, where typing finds it: a session's line
-# does not name its group.
-printf '%s' "$sessions" | awk -F '\t' '
-    {
-        target = $1
-        if (sub(/^(├|└)── /, "", target)) target = group ":" target
-        else group = target
-        printf "%s\t%s%999s%s\n", target, $0, "", target
-    }' |
-    fzf --reverse --delimiter='\t' --with-nth=2.. --prompt='rmx> ' \
-    --exact --no-sort --no-hscroll --ellipsis='' \
-    --header='enter: open · ctrl-n: new session in the group typed' \
+keys='enter open · ^n new session · ^g new group · ^r rename · ^x kill'
+
+# What fzf picks from: a session or group, its group, and the line to show.
+list() {
+    "$RMX" ls --tree | awk -F '\t' '
+        function style(code, text) { return "\033[" code "m" text "\033[m" }
+        {
+            target = $1
+            if (sub(/^(├|└)── /, "", target)) {
+                branch = substr($1, 1, length($1) - length(target))
+                line = style(2, branch) ($3 == "*" ? style("1;32", target " ●") : target)
+                if ($2 != "") line = line "  " style(33, $2)
+            } else {
+                group = target
+                line = style("1;34", group)
+            }
+            printf "%s\t%s\t%s\n", target, group, line
+        }'
+}
+
+# Has the prompt ask for something. What is typed then does not search.
+ask() {
+    echo "unbind(change)+disable-search+clear-query+change-header(enter confirm · esc cancel)+change-prompt($1 )"
+}
+
+# Has it search again, in the sessions there are now.
+search() {
+    echo "track-current+clear-query+enable-search+change-header($keys)+change-prompt(rmx> )+reload-sync(sh \"\$SELECT\" list)"
+}
+
+# What fzf runs: a key, and the target and group it was pressed on.
+case $1 in
+list) list ;;
+# Only a session is renamed or ended, not a group.
+rename) [ "$2" = "$3" ] || ask 'rename>' ;;
+kill) [ "$2" = "$3" ] || ask 'kill?' ;;
+group) ask 'new group>' ;;
+esc) [ "$FZF_PROMPT" = 'rmx> ' ] && echo abort || search ;;
+enter)
+    case $FZF_PROMPT in
+    rename*) "$RMX" rename "$2" "$FZF_QUERY" && search ;;
+    kill*) "$RMX" kill "$2" && search ;;
+    new*) [ -z "$FZF_QUERY" ] || echo 'become("$RMX" attach {q})' ;;
+    *) echo 'become("$RMX" attach {1})' ;;
+    esac
+    ;;
+esac
+[ $# = 0 ] || exit 0
+
+lines=$(list) || exit
+here=$(printf '%s\n' "$lines" | cut -f 1 | grep -nxF -- "$RMX_SESSION" | cut -d : -f 1)
+
+printf '%s' "$lines" | fzf --with-shell='sh -c' \
+    --ansi --delimiter='\t' --with-nth=3 --exact --no-sort \
+    --reverse --prompt='rmx> ' --header="$keys" --info=inline-right \
+    --color='header:8,border:8,label:8,separator:8' \
     --preview='"$RMX" history --vt --screen {1} 2>/dev/null' \
-    --preview-window=down,70%,follow \
-    --bind="load:pos(${here:-1})" \
-    --bind=change:first \
-    --bind='enter:become("$RMX" attach {1})' \
-    --bind='ctrl-n:become("$RMX" attach {q}:+)'
+    --preview-window=down,70%,border-top,follow \
+    --bind="result:pos(${here:-1})+unbind(result)" \
+    --bind='change:first' \
+    --bind='focus:transform-preview-label:echo " "{1}" "' \
+    --bind='load:rebind(change)+untrack-current+transform-preview-label:echo " "{1}" "' \
+    --bind='enter:transform:sh "$SELECT" enter {1}' \
+    --bind='esc:transform:sh "$SELECT" esc' \
+    --bind='ctrl-n:become("$RMX" attach {2}:+)' \
+    --bind='ctrl-g:transform:sh "$SELECT" group' \
+    --bind='ctrl-r:transform:sh "$SELECT" rename {1} {2}' \
+    --bind='ctrl-x:transform:sh "$SELECT" kill {1} {2}'

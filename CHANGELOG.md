@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- `ls --tree` names a session as `<group>:<id>`
+- Fixed: when a session ended under a popup, its terminal was given up instead
+  of moving on
+
 ## [0.1.0] - 2026-12-22
 
 First release.
@@ -12,4 +18,5 @@ First release.
   is one
 - Linux and macOS
 
+[Unreleased]: https://github.com/uchouT/rmx/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/uchouT/rmx/releases/tag/v0.1.0

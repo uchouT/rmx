@@ -41,7 +41,8 @@ one. It finds the `rmx` which runs it in `$RMX`, and the session it was
 opened from in `$RMX_SESSION`.
 
 `rmx-select` is one such popup, a picker which previews each session's screen.
-It needs [fzf](https://github.com/junegunn/fzf) 0.38 or later:
+It makes, renames and ends sessions too, and names its keys at the top. It
+needs [fzf](https://github.com/junegunn/fzf) 0.51 or later:
 
 ```sh
 export RMX_POPUP=rmx-select

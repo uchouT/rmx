@@ -86,11 +86,12 @@ fn list(tree: bool) -> Result<()> {
         return Ok(());
     }
     for group in sessions.chunk_by(|a, b| a.addr.group == b.addr.group) {
-        println!("{}", group[0].addr.group);
+        let name = group[0].addr.group;
+        println!("{name}");
         for (i, session) in group.iter().enumerate() {
             let last = i + 1 == group.len();
             let branch = if last { "└──" } else { "├──" };
-            println!("{branch} {}\t{}", session.addr.id, about(session));
+            println!("{branch} {name}:{}\t{}", session.addr.id, about(session));
         }
     }
     Ok(())
