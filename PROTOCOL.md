@@ -1,6 +1,6 @@
 # The rmx protocol
 
-Version 1. Spoken between an `rmx` process and the rmx daemon, over the unix
+Version 2. Spoken between an `rmx` process and the rmx daemon, over the unix
 stream socket `rmx.sock`.
 
 This document specifies what the two ends of a connection can observe, not
@@ -80,13 +80,14 @@ Integers are little-endian. Nothing is padded.
 | `address` | `string` group, `u32` id |
 | `size` | `u16` columns, `u16` rows, `u16` width in pixels, `u16` height in pixels |
 | `place` | `u8` kind, then the kind's fields; see [Place](#place) |
+| `scope` | `u8` kind, then the kind's fields; see [Kill](#kill) |
 | `directory` | `u8` kind, then the kind's fields; see [Attach](#attach) |
 
 A packet is a header and a payload:
 
 | Field | Type | |
 |---|---|---|
-| version | `u8` | 1 |
+| version | `u8` | 2 |
 | type | `u8` | see [Packets](#packets) |
 | length | `u32` | bytes of payload which follow; at most 1048576 |
 
@@ -98,7 +99,7 @@ Requests, on a control connection:
 |---|---|---|---|
 | 0x01 | [`List`](#list) | | `Sessions` |
 | 0x02 | [`Rename`](#rename) | `address`, `string` name | `Ok` or `Error` |
-| 0x03 | [`Kill`](#kill) | `address` | `Ok` or `Error` |
+| 0x03 | [`Kill`](#kill) | `scope` | `Ok` or `Error` |
 | 0x04 | [`Send`](#send) | `address`, `bytes` | `Ok` or `Error` |
 | 0x05 | [`History`](#history) | `address`, `u8` format, `u32` scrollback lines | `Text`…, then `Ok`; or `Error` |
 | 0x06 | [`Switch`](#switch) | `address`, `place` | `Ok` or `Error` |
@@ -144,7 +145,8 @@ A place says how to find a session. `Attach`, `Switch` and `Go` carry one.
 | 3 | New | `string` group | always a new one | |
 
 A session which is started gets an id one above the highest in its group, or
-0 in a group without sessions.
+0 in a group without sessions. Killed sessions whose process has yet to exit
+count here, and only here.
 
 Finding a group's session, or starting one, is a single step of the daemon:
 two connections which attach to the same missing group at the same moment
@@ -165,9 +167,19 @@ Sets the session's name. An empty name clears it.
 
 ### Kill
 
-Ends the session as closing its terminal window would: the daemon closes the
-PTY, which hangs up the processes on it. `Ok` means the hangup is sent. Once
-the process has exited, the session's connections receive `Exited`.
+Ends sessions as closing their terminal windows would: the daemon closes the
+PTYs, which hangs up the processes on them.
+
+| Kind | Scope | Fields | Ends | If there is none |
+|---|---|---|---|---|
+| 0 | Session | `address` | the one at the address | fails |
+| 2 | Group | `string` group | all of the group's | fails |
+
+The kinds are those of the same [places](#place).
+
+`Ok` means the sessions are gone: no request which follows finds them. Their
+processes exit on their own time, and one which ignores the hangup is killed.
+Once its process has exited, a session's connections receive `Exited`.
 
 ### Send
 
@@ -385,6 +397,18 @@ Printing what a session shows:
 < Text("$ make\n...")
 < Text("...")
 < Ok
+```
+
+Ending a whole group. The terminal on `notes:0` learns of it once the process
+has exited, and finds nothing left to move to:
+
+```
+K> Kill(Group "notes")
+K< Ok
+N< Exited(signal 1)
+   (the daemon closes N)
+M> Attach(Last "notes", 100x30, Home, "TERM=xterm-kitty\0")
+M< Error(NoGroup)
 ```
 
 The session ends, and the client moves to the group's last used one. Had the

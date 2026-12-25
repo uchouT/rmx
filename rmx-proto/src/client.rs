@@ -1,7 +1,7 @@
 //! What a client sends.
 
 use crate::cursor::str_size;
-use crate::{Codec, DecodeError, Packet, Place, Reader, SessionAddr, Writer};
+use crate::{Codec, DecodeError, Packet, Place, Reader, Scope, SessionAddr, Writer};
 
 const LIST: u8 = 0x01;
 const RENAME: u8 = 0x02;
@@ -26,8 +26,8 @@ pub enum ControlMessage<'a> {
         addr: SessionAddr<'a>,
         name: &'a str,
     },
-    /// Ends a session.
-    Kill(SessionAddr<'a>),
+    /// Ends a session, or every session of a group.
+    Kill(Scope<'a>),
     /// Writes bytes to a session's PTY, as typed.
     Send {
         addr: SessionAddr<'a>,
@@ -121,7 +121,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
         match self {
             Self::List => 0,
             Self::Rename { addr, name } => addr.size() + str_size(name),
-            Self::Kill(addr) => addr.size(),
+            Self::Kill(scope) => scope.size(),
             Self::Send { addr, bytes } => addr.size() + bytes.len(),
             Self::History { addr, .. } => addr.size() + 1 + 4,
             Self::Switch { addr, place } => addr.size() + place.size(),
@@ -138,7 +138,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 addr.write(w);
                 w.str(name);
             }
-            Self::Kill(addr) => addr.write(w),
+            Self::Kill(scope) => scope.write(w),
             Self::Send { addr, bytes } => {
                 addr.write(w);
                 w.bytes(bytes);
@@ -177,7 +177,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 addr: SessionAddr::read(r)?,
                 name: r.str()?,
             },
-            KILL => Self::Kill(SessionAddr::read(r)?),
+            KILL => Self::Kill(Scope::read(r)?),
             SEND => Self::Send {
                 addr: SessionAddr::read(r)?,
                 bytes: r.rest(),

@@ -25,7 +25,7 @@ use self::codec::Codec;
 use self::cursor::{Reader, Writer, str_size};
 
 /// The protocol version, sent in every packet.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 /// A session: its group and its id within the group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,15 +34,21 @@ pub struct SessionAddr<'a> {
     pub id: u32,
 }
 
+/// A session, or a whole group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    Session(SessionAddr<'a>),
+    Group(&'a str),
+}
+
 /// How to find a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place<'a> {
-    /// The one with this address, which must exist.
-    Session(SessionAddr<'a>),
+    /// The session with this address, which must exist; or the group's most
+    /// recently used one, or a new one if it has none.
+    At(Scope<'a>),
     /// The group's most recently used one, which must exist.
     Last(&'a str),
-    /// The group's most recently used one, or a new one if it has none.
-    Group(&'a str),
     /// A new one in the group.
     New(&'a str),
 }
@@ -84,39 +90,75 @@ impl<'a> SessionAddr<'a> {
     }
 }
 
-impl<'a> Place<'a> {
+impl<'a> Scope<'a> {
+    // `Place` has 1 and 3.
     const SESSION: u8 = 0;
-    const LAST: u8 = 1;
     const GROUP: u8 = 2;
-    const NEW: u8 = 3;
 
     fn size(&self) -> usize {
         1 + match self {
             Self::Session(addr) => addr.size(),
-            Self::Last(group) | Self::Group(group) | Self::New(group) => str_size(group),
+            Self::Group(group) => str_size(group),
         }
     }
 
     fn write(&self, w: &mut Writer<'_>) {
-        w.u8(match self {
-            Self::Session(_) => Self::SESSION,
-            Self::Last(_) => Self::LAST,
-            Self::Group(_) => Self::GROUP,
-            Self::New(_) => Self::NEW,
-        });
         match *self {
-            Self::Session(addr) => addr.write(w),
-            Self::Last(group) | Self::Group(group) | Self::New(group) => w.str(group),
+            Self::Session(addr) => {
+                w.u8(Self::SESSION);
+                addr.write(w);
+            }
+            Self::Group(group) => {
+                w.u8(Self::GROUP);
+                w.str(group);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        let kind = r.u8()?;
+        Self::read_kind(kind, r)
+    }
+
+    fn read_kind(kind: u8, r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        Ok(match kind {
+            Self::SESSION => Self::Session(SessionAddr::read(r)?),
+            Self::GROUP => Self::Group(r.str()?),
+            _ => return Err(DecodeError::Malformed("unknown scope or place")),
+        })
+    }
+}
+
+impl<'a> Place<'a> {
+    const LAST: u8 = 1;
+    const NEW: u8 = 3;
+
+    fn size(&self) -> usize {
+        match self {
+            Self::At(scope) => scope.size(),
+            Self::Last(group) | Self::New(group) => 1 + str_size(group),
+        }
+    }
+
+    fn write(&self, w: &mut Writer<'_>) {
+        match *self {
+            Self::At(scope) => scope.write(w),
+            Self::Last(group) => {
+                w.u8(Self::LAST);
+                w.str(group);
+            }
+            Self::New(group) => {
+                w.u8(Self::NEW);
+                w.str(group);
+            }
         }
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
         Ok(match r.u8()? {
-            Self::SESSION => Self::Session(SessionAddr::read(r)?),
             Self::LAST => Self::Last(r.str()?),
-            Self::GROUP => Self::Group(r.str()?),
             Self::NEW => Self::New(r.str()?),
-            _ => return Err(DecodeError::Malformed("unknown place")),
+            kind => Self::At(Scope::read_kind(kind, r)?),
         })
     }
 }
