@@ -24,7 +24,7 @@ rustix = { version = "1", features = ["event", "fs", "process", "pty", "stdio", 
 signal-hook = "0.3"
 signal-hook-mio = { version = "0.2", features = ["support-v1_0"] }
 
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", default-features = false }
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "d02969b987f5bb413bff1a08e42c5ad70af4acf8", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
