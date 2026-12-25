@@ -5,7 +5,7 @@
 
 use rmx_proto::client::{ControlMessage, Directory, SessionMessage, Size};
 use rmx_proto::daemon::{self, Error};
-use rmx_proto::{Place, SessionAddr};
+use rmx_proto::{Place, Scope, SessionAddr};
 
 use crate::term::{RMX, Rmx, eventually};
 
@@ -98,6 +98,23 @@ fn a_session_which_ends_under_a_popup_leads_to_the_next() {
 }
 
 #[test]
+fn a_killed_group_is_gone_at_once_and_leads_nowhere() {
+    let rmx = Rmx::new();
+    let _other = rmx.attach("other");
+    let mut term = rmx.attach("g");
+    // Outlives the hangup for a while.
+    term.input("trap '' HUP; echo zero-$((1+1)); exec sleep 60\r");
+    term.expect("zero-2");
+    term.input("\x02cecho one-$((1+1))\r");
+    term.expect("one-2");
+
+    eventually(|| rmx.run(&["ls"]).contains("other:0"));
+    rmx.run(&["kill", "g"]);
+    assert_eq!(rmx.run(&["ls"]), "other:0\t\n");
+    term.expect("[g:1 ");
+}
+
+#[test]
 fn terminals_share_a_session_and_the_one_typed_in_sets_its_size() {
     let rmx = Rmx::new();
     // Both may start the daemon, and the group.
@@ -123,7 +140,7 @@ fn packets_behind_an_attach_reach_the_session() {
     let mut conn = rmx.connect();
     let addr = SessionAddr { group: "g", id: 0 };
     conn.send(&ControlMessage::Attach {
-        place: Place::Session(addr),
+        place: Place::At(Scope::Session(addr)),
         size: Size::default(),
         dir: Directory::Home,
         env: b"",

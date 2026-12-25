@@ -5,7 +5,7 @@ use std::fmt::Debug;
 
 use rmx_proto::client::{self, Directory, Format, Size};
 use rmx_proto::daemon::{self, Error, Exit, SessionInfo};
-use rmx_proto::{Packet, Place, SessionAddr};
+use rmx_proto::{Packet, Place, Scope, SessionAddr};
 
 use crate::oracle;
 
@@ -35,7 +35,10 @@ fn every_packet_has_its_bytes() {
         0x02,
         &[G2, b"\x03\0\0\0n\xc3\xa9"],
     );
-    check(Request::Kill(ADDR), 0x03, &[G2]);
+    let kill = Request::Kill(Scope::Session(ADDR));
+    check(kill, 0x03, &[b"\0", G2]);
+    let kill = Request::Kill(Scope::Group("g"));
+    check(kill, 0x03, &[b"\x02\x01\0\0\0g"]);
     let bytes = b"ls\r";
     check(Request::Send { addr: ADDR, bytes }, 0x04, &[G2, bytes]);
     for (format, byte) in [(Format::Plain, 0), (Format::Vt, 1)] {
@@ -46,7 +49,7 @@ fn every_packet_has_its_bytes() {
         };
         check(history, 0x05, &[G2, &[byte], b"\0\x01\0\0"]);
     }
-    let place = Place::Session(ADDR);
+    let place = Place::At(Scope::Session(ADDR));
     check(
         Request::Switch { addr: ADDR, place },
         0x06,
@@ -58,7 +61,7 @@ fn every_packet_has_its_bytes() {
         &[b"\x01\x01\0\0\0g", size, b"\0"],
     );
     check(
-        attach(Place::Group("g"), Directory::Path("/"), b"A=b\0"),
+        attach(Place::At(Scope::Group("g")), Directory::Path("/"), b"A=b\0"),
         0x07,
         &[b"\x02\x01\0\0\0g", size, b"\x01\x01\0\0\0/", b"A=b\0"],
     );
@@ -113,14 +116,14 @@ fn every_packet_has_its_bytes() {
         &[b"\0\xff\xff\xff\xff"],
     );
     check(Event::Exited(Exit::Signal(9)), 0xa0, &[b"\x01\x09\0\0\0"]);
-    check(Event::Go(Place::Session(ADDR)), 0xa1, &[b"\0", G2]);
+    check(Event::Go(place), 0xa1, &[b"\0", G2]);
 }
 
 /// `message` is the packet of this type and payload, and one a byte off is
 /// refused or is another message, but does no harm.
 fn check<'a, M: Packet<'a> + Debug>(message: M, packet_type: u8, payload: &[&[u8]]) {
     let payload = payload.concat();
-    let header = [1, packet_type, payload.len() as u8, 0, 0, 0];
+    let header = [2, packet_type, payload.len() as u8, 0, 0, 0];
     let packet = [&header[..], &payload].concat();
     assert_eq!(oracle::encode(&message), packet, "{message:?}");
     near(&[&[packet_type], &payload[..]].concat(), oracle::packet);
@@ -131,8 +134,8 @@ fn a_stream_is_the_same_packets_however_it_is_cut() {
     let input = oracle::encode(&client::SessionMessage::Input(b"keys"));
     let pause = oracle::encode(&client::SessionMessage::Pause);
     let packets = [input, pause].concat().repeat(3);
-    let unfinished = b"\x01\x10\x04\0\0\0ke";
-    let too_large = b"\x01\x10\xff\xff\xff\xff";
+    let unfinished = b"\x02\x10\x04\0\0\0ke";
+    let too_large = b"\x02\x10\xff\xff\xff\xff";
     oracle::stream(&[&packets, &unfinished[..]].concat());
     oracle::stream(&[&packets, &too_large[..], &packets].concat());
 }

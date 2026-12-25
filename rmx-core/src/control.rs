@@ -9,15 +9,18 @@ use core::cmp::Reverse;
 
 use rmx_proto::client::{ControlMessage, Directory, Size};
 use rmx_proto::daemon::{self, Error, SessionInfo};
-use rmx_proto::{Place, SessionAddr};
+use rmx_proto::{Place, Scope, SessionAddr};
 
-use crate::push;
+use crate::{Addr, push};
 
 /// The sessions, by group. A group is nothing more than the sessions which
 /// carry its name: it appears with the first and is gone with the last.
 #[derive(Default)]
 pub struct Control {
     groups: BTreeMap<String, BTreeMap<u32, Entry>>,
+    /// Sessions which were killed and whose processes have yet to exit. No
+    /// request finds them, but their ids are still taken.
+    ending: Vec<Addr>,
     /// Counts attaches, to tell which session of a group was used last.
     clock: u64,
 }
@@ -45,6 +48,9 @@ pub enum Step<'a> {
     ///
     /// [`Session::request`]: crate::Session::request
     Visit { addr: SessionAddr<'a> },
+    /// End these sessions. They are gone for every request which follows,
+    /// but keep their ids until each has [`exited`](Control::exited).
+    Kill { addrs: Vec<SessionAddr<'a>> },
     /// The connection is a session connection of this session from here on:
     /// give it to the session for good, for [`Session::join`] with `name`
     /// and `size`. The packet is dealt with.
@@ -75,7 +81,7 @@ pub struct Start<'a> {
 
 impl Control {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.is_empty() && self.ending.is_empty()
     }
 
     /// Takes a packet of a control connection.
@@ -100,8 +106,17 @@ impl Control {
                 }
                 Err(error) => daemon::ControlMessage::Error(error),
             },
-            ControlMessage::Kill(addr)
-            | ControlMessage::Send { addr, .. }
+            ControlMessage::Kill(scope) => match self.kill(scope) {
+                Ok(addrs) => {
+                    push(&mut send, &daemon::ControlMessage::Ok);
+                    return Outcome {
+                        send,
+                        then: Step::Kill { addrs },
+                    };
+                }
+                Err(error) => daemon::ControlMessage::Error(error),
+            },
+            ControlMessage::Send { addr, .. }
             | ControlMessage::History { addr, .. }
             | ControlMessage::Switch { addr, .. } => match self.entry(addr) {
                 Ok(_) => {
@@ -129,9 +144,34 @@ impl Control {
         }
     }
 
-    /// A session ended, or could not be started. A group goes with its last
-    /// session.
+    /// A session ended, or could not be started.
     pub fn exited(&mut self, addr: SessionAddr<'_>) {
+        self.remove(addr);
+        self.ending.retain(|ending| ending.borrow() != addr);
+    }
+
+    /// Takes the sessions out of the registry; returns their addresses.
+    fn kill<'a>(&mut self, scope: Scope<'a>) -> Result<Vec<SessionAddr<'a>>, Error> {
+        let addrs = match scope {
+            Scope::Session(addr) => {
+                self.entry(addr)?;
+                Vec::from([addr])
+            }
+            Scope::Group(group) => {
+                let sessions = self.groups.get(group).ok_or(Error::NoGroup)?;
+                let ids = sessions.keys();
+                ids.map(|&id| SessionAddr { group, id }).collect()
+            }
+        };
+        for &addr in &addrs {
+            self.remove(addr);
+            self.ending.push(addr.into());
+        }
+        Ok(addrs)
+    }
+
+    /// A group goes with its last session.
+    fn remove(&mut self, addr: SessionAddr<'_>) {
         if let Some(sessions) = self.groups.get_mut(addr.group) {
             sessions.remove(&addr.id);
             if sessions.is_empty() {
@@ -149,12 +189,12 @@ impl Control {
         start: Start<'a>,
     ) -> Result<Step<'a>, Error> {
         let (addr, start) = match place {
-            Place::Session(addr) => (addr, None),
+            Place::At(Scope::Session(addr)) => (addr, None),
             Place::Last(group) => {
                 let id = self.last_used(group).ok_or(Error::NoGroup)?;
                 (SessionAddr { group, id }, None)
             }
-            Place::Group(group) => match self.last_used(group) {
+            Place::At(Scope::Group(group)) => match self.last_used(group) {
                 Some(id) => (SessionAddr { group, id }, None),
                 None => (self.add(group), Some(start)),
             },
@@ -172,10 +212,13 @@ impl Control {
         })
     }
 
-    /// Adds a session to `group`, with an id one past the highest there.
+    /// Adds a session to `group`, with an id one past the highest there,
+    /// ending ones included.
     fn add<'a>(&mut self, group: &'a str) -> SessionAddr<'a> {
+        let ending = self.ending.iter().filter(|addr| addr.group == group);
+        let ending = ending.map(|addr| addr.id).max();
         let sessions = self.groups.entry(group.to_owned()).or_default();
-        let last = sessions.keys().next_back();
+        let last = sessions.keys().next_back().copied().max(ending);
         let id = last.map_or(0, |last| last + 1);
         sessions.insert(
             id,

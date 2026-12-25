@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
-use rmx_proto::{Place, SessionAddr};
+use rmx_proto::{Place, Scope, SessionAddr};
 
 /// A session of a group. Written `group`, `group:<id>` or `group:+`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +35,17 @@ impl Target {
     pub fn place(&self) -> Place<'_> {
         let group = &self.group;
         match self.session {
-            Which::LastUsed => Place::Group(group),
-            Which::Id(id) => Place::Session(SessionAddr { group, id }),
+            Which::LastUsed => Place::At(Scope::Group(group)),
+            Which::Id(id) => Place::At(Scope::Session(SessionAddr { group, id })),
             Which::New => Place::New(group),
+        }
+    }
+
+    /// For commands which act on a session or a whole group.
+    pub fn scope(&self) -> Result<Scope<'_>> {
+        match self.session {
+            Which::LastUsed => Ok(Scope::Group(&self.group)),
+            _ => Ok(Scope::Session(self.addr()?)),
         }
     }
 

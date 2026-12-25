@@ -80,16 +80,8 @@ pub struct Outcome {
 pub struct Answer {
     /// The answer, encoded.
     pub send: Vec<u8>,
-    pub then: Step,
-}
-
-pub enum Step {
-    /// Nothing more than the answer.
-    Next,
-    /// Hang up the PTY before the answer goes out.
-    Kill,
-    /// `send` is for session connection `conn`: packets encoded.
-    Tell { conn: ConnId, send: Vec<u8> },
+    /// Packets for a session connection, encoded.
+    pub tell: Option<(ConnId, Vec<u8>)>,
 }
 
 impl<V: Vt> Session<V> {
@@ -195,19 +187,14 @@ impl<V: Vt> Session<V> {
     /// Takes a request about this session, of a control connection which is
     /// handed over for it and given back after.
     pub fn request(&mut self, packet: &[u8]) -> Answer {
-        let mut send = Vec::new();
-        let then = match rmx_proto::decode(packet) {
-            Ok(ControlMessage::Kill(_)) => {
-                push(&mut send, &daemon::ControlMessage::Ok);
-                Step::Kill
-            }
+        let (mut send, mut tell) = (Vec::new(), None);
+        let answer = match rmx_proto::decode(packet) {
             Ok(ControlMessage::Send { bytes, .. }) => {
                 if self.write(bytes) {
-                    push(&mut send, &daemon::ControlMessage::Ok);
+                    daemon::ControlMessage::Ok
                 } else {
-                    push(&mut send, &daemon::ControlMessage::Error(Error::Full));
+                    daemon::ControlMessage::Error(Error::Full)
                 }
-                Step::Next
             }
             Ok(ControlMessage::History {
                 format, scrollback, ..
@@ -216,31 +203,22 @@ impl<V: Vt> Session<V> {
                 for chunk in text.chunks(MAX_PAYLOAD) {
                     push(&mut send, &daemon::ControlMessage::Text(chunk));
                 }
-                push(&mut send, &daemon::ControlMessage::Ok);
-                Step::Next
+                daemon::ControlMessage::Ok
             }
             Ok(ControlMessage::Switch { place, .. }) => match self.leader {
                 Some(leader) => {
                     let mut go = Vec::new();
                     push(&mut go, &daemon::SessionMessage::Go(place));
-                    push(&mut send, &daemon::ControlMessage::Ok);
-                    Step::Tell {
-                        conn: leader,
-                        send: go,
-                    }
+                    tell = Some((leader, go));
+                    daemon::ControlMessage::Ok
                 }
-                None => {
-                    push(&mut send, &daemon::ControlMessage::Error(Error::NoClient));
-                    Step::Next
-                }
+                None => daemon::ControlMessage::Error(Error::NoClient),
             },
             // The control thread answers the others itself.
-            Ok(_) | Err(_) => {
-                push(&mut send, &daemon::ControlMessage::Error(Error::Invalid));
-                Step::Next
-            }
+            Ok(_) | Err(_) => daemon::ControlMessage::Error(Error::Invalid),
         };
-        Answer { send, then }
+        push(&mut send, &answer);
+        Answer { send, tell }
     }
 
     /// The connection is gone. The oldest remaining one takes over from a

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `rmx kill <group>` ends every session of a group, as does `rmx-select` on a
+  group's line
+- A killed session is gone at once, not only when its process has exited
+- The protocol is version 2. A daemon which outlives the upgrade refuses the
+  new `rmx`: end its sessions first
 - `ls --tree` names a session as `<group>:<id>`
 - Fixed: when a session ended under a popup, its terminal was given up instead
   of moving on

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use mio::net::UnixStream;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
-use rmx_core::session::{Answer, Outcome, Step};
+use rmx_core::session::{Answer, Outcome};
 use rmx_core::{Addr, Conn, ConnId};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::Size;
@@ -56,6 +56,8 @@ pub enum Command {
     /// A control connection whose next packet is a request about this
     /// session. It goes back once the request is answered.
     Visit { conn: ClientConn },
+    /// End the session.
+    Kill,
 }
 
 /// What a session sends the control thread.
@@ -187,7 +189,7 @@ struct Worker<'a> {
 
     state: State,
     conns: BTreeMap<ConnId, ClientConn>,
-    /// A request asked for the session to be ended.
+    /// The session is to end.
     killed: bool,
 }
 
@@ -251,6 +253,7 @@ impl<'a> Worker<'a> {
                                     self.attach(conn, &name, size);
                                 }
                                 Command::Visit { conn } => self.visit(conn),
+                                Command::Kill => self.killed = true,
                             }
                         }
                     }
@@ -306,16 +309,10 @@ impl<'a> Worker<'a> {
     /// gives the connection back.
     fn visit(&mut self, mut conn: ClientConn) {
         if let Ok(Some(packet)) = conn.raw() {
-            let Answer { send, then } = self.state.request(packet);
+            let Answer { send, tell } = self.state.request(packet);
             self.write_input();
-            match then {
-                Step::Next => {}
-                // Hung up before the answer goes out.
-                Step::Kill => {
-                    self.hang_up();
-                    self.killed = true;
-                }
-                Step::Tell { conn, send } => self.tell(conn, &send),
+            if let Some((id, send)) = tell {
+                self.tell(id, &send);
             }
             conn.skip();
             conn.send_raw(&send);
@@ -540,6 +537,7 @@ impl<'a> Worker<'a> {
                     conn.skip();
                     conn
                 }
+                Command::Kill => continue,
             };
             let gone = daemon::ControlMessage::Error(daemon::Error::NoSession);
             let _ = conn.send(&gone);

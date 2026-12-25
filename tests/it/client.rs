@@ -5,7 +5,7 @@ use rmx_core::Client;
 use rmx_core::client::{Link, Move, Outcome, Step};
 use rmx_proto::client::{SessionMessage, Size};
 use rmx_proto::daemon::{self, ControlMessage, Error, Exit};
-use rmx_proto::{Packet, Place, SessionAddr};
+use rmx_proto::{Packet, Place, Scope, SessionAddr};
 
 use crate::oracle::encode;
 
@@ -67,7 +67,7 @@ impl Wire {
     /// Attached to `g:0`, with nothing sent since.
     fn attached() -> Self {
         let mut client = Client::new(Size::default(), Vec::new());
-        client.attach(Place::Group("g"), None).unwrap();
+        client.attach(Place::At(Scope::Group("g")), None).unwrap();
         let mut wire = Self {
             client,
             session: Vec::new(),

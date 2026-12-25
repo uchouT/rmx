@@ -39,7 +39,7 @@ fn run() -> Result<()> {
         ["ls" | "list", "--tree"] => list(true),
         ["k" | "kill", target] => {
             let target: Target = target.parse()?;
-            request(&[ControlMessage::Kill(target.addr()?)])
+            request(&[ControlMessage::Kill(target.scope()?)])
         }
         ["r" | "rename", target, name] => {
             let target: Target = target.parse()?;

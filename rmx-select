@@ -42,9 +42,9 @@ search() {
 # What fzf runs: a key, and the target and group it was pressed on.
 case $1 in
 list) list ;;
-# Only a session is renamed or ended, not a group.
+# Only a session has a name to change.
 rename) [ "$2" = "$3" ] || ask 'rename>' ;;
-kill) [ "$2" = "$3" ] || ask 'kill?' ;;
+kill) [ "$2" = "$3" ] && ask 'kill the whole group?' || ask 'kill?' ;;
 group) ask 'new group>' ;;
 esc) [ "$FZF_PROMPT" = 'rmx> ' ] && echo abort || search ;;
 enter)

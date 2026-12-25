@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use rmx_proto::client::{ControlMessage, Directory, SessionMessage, Size};
 use rmx_proto::daemon::{self, Exit, SessionInfo};
-use rmx_proto::{MAX_PAYLOAD, Place, SessionAddr};
+use rmx_proto::{MAX_PAYLOAD, Place, Scope, SessionAddr};
 
 use crate::terminal::Input;
 use crate::{Addr, push};
@@ -239,7 +239,7 @@ impl Client {
 
     /// Someone switched the terminal to `place`.
     fn go(&mut self, place: Place<'_>) -> Step {
-        let here = self.current().map(Place::Session);
+        let here = self.current().map(|addr| Place::At(Scope::Session(addr)));
         if self.pending.is_some() || here == Some(place) {
             Step::Next
         } else {
@@ -328,7 +328,7 @@ impl Client {
                 let addrs: Vec<SessionAddr<'s>> = in_group.map(|s| s.addr).collect();
                 let at = addrs.iter().position(|addr| addr.id == *id)?;
                 let next = addrs.get(around(addrs.len(), at, forward)?)?;
-                Some(Place::Session(*next))
+                Some(Place::At(Scope::Session(*next)))
             }
             Move::NextGroup | Move::PreviousGroup => {
                 // Sessions come ordered by group.

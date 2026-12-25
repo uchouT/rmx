@@ -210,6 +210,15 @@ impl Daemon {
                     None
                 }
                 Step::Visit { addr } => Some(Away::Visit(addr.into())),
+                Step::Kill { addrs } => {
+                    for addr in addrs {
+                        if let Some(handle) = sessions.get(&addr.into()) {
+                            // One which cannot take it is ending already.
+                            let _ = handle.mailbox.post(Command::Kill);
+                        }
+                    }
+                    None
+                }
                 Step::Attach {
                     addr,
                     name,
