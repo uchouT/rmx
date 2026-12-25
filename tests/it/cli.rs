@@ -27,6 +27,8 @@ fn a_session_outlives_its_terminal() {
     let mut term = rmx.attach("work");
     term.expect("first-2");
     term.expect("second-2");
+    term.input(&format!("{RMX} rename mine\r"));
+    eventually(|| rmx.run(&["ls"]) == "work:0\tmine\n");
 }
 
 #[test]

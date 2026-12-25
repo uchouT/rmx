@@ -9,7 +9,8 @@ usage: rmx <command>
                                  marks $RMX_SESSION; --tree draws them below
                                  their groups
   k, kill <group>[:<id>]            end a session, or all of a group
-  r, rename <group>:<id> <name>     set a session's display name
+  r, rename [<group>:<id>] <name>   set the display name of a session, or of
+                                 $RMX_SESSION
   send <group>:<id> [<text>]     write the text, or stdin, to a session as if
                                  typed; nothing is added, not even a newline
   history [<group>:<id>]         print a session's scrollback and screen, or

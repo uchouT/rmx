@@ -41,11 +41,8 @@ fn run() -> Result<()> {
             let target: Target = target.parse()?;
             request(&[ControlMessage::Kill(target.scope()?)])
         }
-        ["r" | "rename", target, name] => {
-            let target: Target = target.parse()?;
-            let addr = target.addr()?;
-            request(&[ControlMessage::Rename { addr, name }])
-        }
+        ["r" | "rename", name] => rename(&Target::current()?, name),
+        ["r" | "rename", target, name] => rename(&target.parse()?, name),
         ["send", target] => {
             let mut bytes = Vec::new();
             io::stdin().read_to_end(&mut bytes)?;
@@ -97,6 +94,11 @@ fn list(tree: bool) -> Result<()> {
     Ok(())
 }
 
+fn rename(target: &Target, name: &str) -> Result<()> {
+    let addr = target.addr()?;
+    request(&[ControlMessage::Rename { addr, name }])
+}
+
 /// Writes bytes to a session's PTY, as the user's typing is.
 fn input(target: &Target, bytes: &[u8]) -> Result<()> {
     let addr = target.addr()?;
@@ -129,9 +131,7 @@ fn history(args: &[&str]) -> Result<()> {
     }
     let target: Target = match target {
         Some(target) => target,
-        None => std::env::var("RMX_SESSION")
-            .context("which session? name it as <group>:<id>")?
-            .parse()?,
+        None => Target::current()?,
     };
 
     let addr = target.addr()?;

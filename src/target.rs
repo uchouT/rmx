@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rmx_proto::{Place, Scope, SessionAddr};
 
 /// A session of a group. Written `group`, `group:<id>` or `group:+`.
@@ -29,6 +29,14 @@ impl Target {
             group: group.to_owned(),
             session,
         }
+    }
+
+    /// The session this runs in, for commands which were not given one.
+    pub fn current() -> Result<Self> {
+        std::env::var("RMX_SESSION")
+            .ok()
+            .context("which session? name it as <group>:<id>")?
+            .parse()
     }
 
     /// Where the session is to be found.
