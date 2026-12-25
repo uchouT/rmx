@@ -11,6 +11,8 @@
 - `ls --tree` names a session as `<group>:<id>`
 - Fixed: when a session ended under a popup, its terminal was given up instead
   of moving on
+- Fixed: the working directory and the colors a program set were garbled or
+  lost when its session was attached again
 
 ## [0.1.0] - 2026-12-22
 

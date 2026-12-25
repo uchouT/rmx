@@ -32,6 +32,26 @@ fn a_session_outlives_its_terminal() {
 }
 
 #[test]
+fn what_a_program_made_of_its_terminal_is_there_again() {
+    let rmx = Rmx::new();
+    let mut term = rmx.attach("g");
+    term.input(r"printf '\033]2;t\a\033]7;file://h/d\a\033]10;#010203\a\033]11;#040506\a'");
+    term.input(r"; printf '\033]12;#070809\aset-%d' $((1+1))");
+    term.input("\r");
+    term.expect("set-2");
+    term.input("\x02d");
+    term.expect("[detached from g:0]");
+
+    rmx.attach("g").expect(concat!(
+        "\x1b]2;t\x1b\\",
+        "\x1b]7;file://h/d\x1b\\",
+        "\x1b]10;rgb:01/02/03\x1b\\",
+        "\x1b]11;rgb:04/05/06\x1b\\",
+        "\x1b]12;rgb:07/08/09\x1b\\",
+    ));
+}
+
+#[test]
 fn the_end_of_a_session_leads_to_the_one_used_last_and_in_the_end_nowhere() {
     let rmx = Rmx::new();
     let mut term = rmx.attach("g");

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use libghostty_vt::Error;
+use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{self, Extras, Formatter};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
@@ -73,16 +74,32 @@ impl Terminal {
         out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
 
         // Not the palette: it would replace the colors of the client's own
-        // terminal with libghostty's defaults.
-        let extras = Extras::ALL.difference(Extras::PALETTE);
+        // terminal with libghostty's defaults. Nor the working directory:
+        // libghostty writes a NUL after it.
+        let extras = Extras::ALL.difference(Extras::PALETTE | Extras::PWD);
         let (start, end) = (Point::Active(origin), Point::Active(last));
         self.format_region(start, end, fmt::Format::Vt, extras, &mut out)?;
 
-        let title = self.term.title()?;
-        if !title.is_empty() {
-            out.extend_from_slice(b"\x1b]2;");
-            out.extend_from_slice(title);
+        let mut osc = |number: u8, value: &[u8]| {
+            out.extend_from_slice(format!("\x1b]{number};").as_bytes());
+            out.extend_from_slice(value);
             out.extend_from_slice(b"\x1b\\");
+        };
+        for (number, value) in [(2, self.term.title()?), (7, self.term.pwd()?)] {
+            if !value.is_empty() {
+                osc(number, value);
+            }
+        }
+        // No defaults are set, so these are the colors the process chose.
+        let colors = [
+            (10, self.term.fg_color()?),
+            (11, self.term.bg_color()?),
+            (12, self.term.cursor_color()?),
+        ];
+        for (number, color) in colors {
+            if let Some(Rgb { r, g, b }) = color {
+                osc(number, format!("rgb:{r:02x}/{g:02x}/{b:02x}").as_bytes());
+            }
         }
         Ok(out)
     }
