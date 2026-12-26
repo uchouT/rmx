@@ -2,6 +2,7 @@
 //! about it.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::vec::Vec;
 
 use rmx_proto::client::{ControlMessage, Format, SessionMessage, Size};
@@ -21,6 +22,9 @@ pub trait Vt {
     /// Takes output of the session's process.
     fn feed(&mut self, bytes: &[u8]);
     fn resize(&mut self, size: Size);
+    /// Whether the process asked to have its terminal's size reported in its
+    /// input: mode 2048. It may not listen for SIGWINCH then.
+    fn reports_size(&self) -> bool;
     /// Bytes which recreate the terminal on a freshly reset one.
     fn snapshot(&mut self) -> Vec<u8>;
     /// The screen in use, below at most `scrollback` lines of scrollback, as
@@ -267,7 +271,8 @@ impl<V: Vt> Session<V> {
         Outcome::default()
     }
 
-    /// Input for the PTY, oldest first. Any packet or request may add to it.
+    /// Input for the PTY, oldest first. Any packet or request may add to it,
+    /// and so may a new size.
     pub fn input(&self) -> &[u8] {
         &self.input
     }
@@ -310,10 +315,20 @@ impl<V: Vt> Session<V> {
 
     fn follow_leader(&mut self) -> Option<Size> {
         let size = self.conns.get(&self.leader?)?.size;
-        (size != self.size).then(|| {
-            self.size = size;
-            self.vt.resize(size);
-            size
-        })
+        if size == self.size {
+            return None;
+        }
+        self.size = size;
+        self.vt.resize(size);
+        if self.vt.reports_size() {
+            // A terminal reports when its own size changes, which it did not
+            // if another one leads now.
+            let report = format!(
+                "\x1b[48;{};{};{};{}t",
+                size.rows, size.cols, size.ypixel, size.xpixel
+            );
+            self.write(report.as_bytes());
+        }
+        Some(size)
     }
 }

@@ -11,6 +11,8 @@
 - `ls --tree` names a session as `<group>:<id>`
 - Fixed: when a session ended under a popup, its terminal was given up instead
   of moving on
+- Fixed: Neovim kept its size when another terminal took the lead, if that
+  terminal reports its size in band, as kitty and Ghostty do
 - Fixed: the working directory and the colors a program set were garbled or
   lost when its session was attached again
 

@@ -289,6 +289,7 @@ impl<'a> Worker<'a> {
     fn attach(&mut self, mut conn: ClientConn, name: &str, size: Size) {
         let (id, Outcome { send, resize, .. }) = self.state.join(name, size);
         self.resize(resize);
+        self.write_input();
         let token = Token(id.0 + FIRST_CLIENT);
         if self
             .poll
@@ -397,6 +398,7 @@ impl<'a> Worker<'a> {
         self.conns.remove(&id);
         let resize = self.state.leave(id);
         self.resize(resize);
+        self.write_input();
     }
 
     fn resize(&self, size: Option<Size>) {

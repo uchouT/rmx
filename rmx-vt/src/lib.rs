@@ -168,6 +168,10 @@ impl Vt for Terminal {
         }
     }
 
+    fn reports_size(&self) -> bool {
+        self.term.mode(Mode::IN_BAND_RESIZE).unwrap_or(false)
+    }
+
     fn snapshot(&mut self) -> Vec<u8> {
         self.try_snapshot().unwrap_or_else(|e| {
             eprintln!("rmx: taking a snapshot of the terminal state: {e}");

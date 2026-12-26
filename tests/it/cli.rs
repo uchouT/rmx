@@ -154,6 +154,21 @@ fn terminals_share_a_session_and_the_one_typed_in_sets_its_size() {
 }
 
 #[test]
+fn a_program_which_asked_for_size_reports_hears_of_another_leader() {
+    let rmx = Rmx::new();
+    let mut a = rmx.attach("g");
+    a.input("printf '\\033[?2048h'; cat\r");
+    a.expect("\x1b[?2048h");
+
+    let b = rmx.attach("g");
+    b.resize(100, 30);
+    b.input("x");
+    a.expect("[48;30;100;0;0t");
+    drop(b);
+    a.expect("[48;24;80;0;0t");
+}
+
+#[test]
 fn packets_behind_an_attach_reach_the_session() {
     let rmx = Rmx::new();
     let _term = rmx.attach("g");
