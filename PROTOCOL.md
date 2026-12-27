@@ -64,8 +64,8 @@ A session connection is either **flowing**, and receives output, or
 
 The PTY has the size of the leader's terminal.
 
-- A connection which attaches to a session without a leader becomes it.
-- A connection which sends `Input` becomes it: the user is at that terminal.
+- A connection which attaches becomes it, and so does one which sends `Input`
+  or `Resume`: the user is at that terminal.
 - When the leader goes, the connection attached longest becomes it.
 
 ## Encoding
@@ -283,7 +283,8 @@ meanwhile is not kept for the connection. A paused connection stays attached,
 and stays the leader if it was.
 
 `Resume` starts the output again: the `Output` which follows first redraws
-the session's screen. Its size is handled as a `Resize`.
+the session's screen. Its size is that of the terminal now, and its sender
+becomes the leader.
 
 ## Output and events
 

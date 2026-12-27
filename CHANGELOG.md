@@ -9,6 +9,8 @@
 - A killed session is gone at once, not only when its process has exited
 - The protocol is version 2. A daemon which outlives the upgrade refuses the
   new `rmx`: end its sessions first
+- A session takes the size of a terminal as soon as it is attached, or back
+  from a popup, not only once something is typed there
 - `rmx rename <name>` renames the session it runs in
 - `ls --tree` names a session as `<group>:<id>`
 - Fixed: when a session ended under a popup, its terminal was given up instead

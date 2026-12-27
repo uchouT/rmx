@@ -102,9 +102,9 @@ impl<V: Vt> Session<V> {
         }
     }
 
-    /// Takes in a session connection whose terminal has `size`. Returns its
-    /// id, and its greeting: `Attached`, with the session's display name
-    /// `name`, then the screen.
+    /// Takes in a session connection whose terminal has `size`: the user is at
+    /// that terminal now, so it leads. Returns its id, and its greeting:
+    /// `Attached`, with the session's display name `name`, then the screen.
     pub fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome) {
         let id = ConnId(self.next_id);
         self.next_id += 1;
@@ -115,7 +115,7 @@ impl<V: Vt> Session<V> {
                 flow: Flow::Live,
             },
         );
-        self.leader.get_or_insert(id);
+        self.leader = Some(id);
 
         let addr = self.addr.borrow();
         let mut send = Vec::new();
@@ -143,11 +143,8 @@ impl<V: Vt> Session<V> {
         match message {
             SessionMessage::Input(bytes) => {
                 // The user does something in this terminal: it leads.
-                let mut resize = None;
-                if self.leader != Some(id) {
-                    self.leader = Some(id);
-                    resize = self.follow_leader();
-                }
+                self.leader = Some(id);
+                let resize = self.follow_leader();
                 self.write(bytes);
                 Outcome {
                     resize,
@@ -179,6 +176,8 @@ impl<V: Vt> Session<V> {
                 Outcome::default()
             }
             SessionMessage::Resume(size) => {
+                // The user is back from whatever else used this terminal.
+                self.leader = Some(id);
                 if let Some(conn) = self.conns.get_mut(&id) {
                     conn.size = size;
                     conn.flow = Flow::Live;
