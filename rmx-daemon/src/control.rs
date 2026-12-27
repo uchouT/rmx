@@ -203,13 +203,13 @@ impl Daemon {
                 ..
             } = &mut *self;
             let Outcome { send, then } = state.process(packet);
-            let away = match then {
-                Step::Next => None,
+            let started = match then {
+                Step::Next => Ok(None),
                 Step::Close => {
                     client.closing = true;
-                    None
+                    Ok(None)
                 }
-                Step::Visit { addr } => Some(Away::Visit(addr.into())),
+                Step::Visit { addr } => Ok(Some(Away::Visit(addr.into()))),
                 Step::Kill { addrs } => {
                     for addr in addrs {
                         if let Some(handle) = sessions.get(&addr.into()) {
@@ -217,7 +217,13 @@ impl Daemon {
                             let _ = handle.mailbox.post(Command::Kill);
                         }
                     }
-                    None
+                    Ok(None)
+                }
+                Step::Create { addr, size, start } => {
+                    let started = start_session(sessions, mailbox, addr, size, start);
+                    started
+                        .map(|()| None)
+                        .map_err(|errno| (Addr::from(addr), errno))
                 }
                 Step::Attach {
                     addr,
@@ -225,29 +231,34 @@ impl Daemon {
                     size,
                     start,
                 } => {
-                    let (kept, name) = (Addr::from(addr), name.to_owned());
                     let started = match start {
                         Some(start) => start_session(sessions, mailbox, addr, size, start),
                         None => Ok(()),
                     };
-                    if let Err(errno) = started {
-                        state.exited(kept.borrow());
-                        client.conn.skip();
-                        let error = daemon::ControlMessage::Error(Error::Spawn { errno });
-                        let _ = client.conn.send(&error);
-                        continue;
-                    }
-                    Some(Away::Attach {
-                        addr: kept,
-                        name,
+                    let away = Away::Attach {
+                        addr: addr.into(),
+                        name: name.to_owned(),
                         size,
-                    })
+                    };
+                    started
+                        .map(|()| Some(away))
+                        .map_err(|errno| (Addr::from(addr), errno))
                 }
             };
-            let Some(away) = away else {
-                client.conn.skip();
-                client.conn.send_raw(&send);
-                continue;
+            let away = match started {
+                Ok(Some(away)) => away,
+                Ok(None) => {
+                    client.conn.skip();
+                    client.conn.send_raw(&send);
+                    continue;
+                }
+                Err((addr, errno)) => {
+                    state.exited(addr.borrow());
+                    client.conn.skip();
+                    let error = daemon::ControlMessage::Error(Error::Spawn { errno });
+                    let _ = client.conn.send(&error);
+                    continue;
+                }
             };
             // A visit leaves its request for the session to read; an attach
             // is dealt with, and the session reads on from what follows it.

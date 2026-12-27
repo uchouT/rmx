@@ -104,6 +104,7 @@ Requests, on a control connection:
 | 0x05 | [`History`](#history) | `address`, `u8` format, `u32` scrollback lines | `Text`…, then `Ok`; or `Error` |
 | 0x06 | [`Switch`](#switch) | `address`, `place` | `Ok` or `Error` |
 | 0x07 | [`Attach`](#attach) | `place`, `size`, `directory`, `bytes` environment | `Attached` or `Error` |
+| 0x08 | [`Create`](#create) | `string` group, `size`, `directory`, `bytes` environment | `Created` or `Error` |
 
 Answers:
 
@@ -114,6 +115,7 @@ Answers:
 | 0x83 | `Ok` | | The request worked. |
 | 0x84 | [`Error`](#errors) | `u8` code, `i32` detail | The request failed. |
 | 0x85 | `Text` | `bytes` | Part of a history; the parts in order are the whole. |
+| 0x86 | `Created` | `address` | This session is started. |
 
 Terminal packets, on a session connection. None is answered:
 
@@ -247,6 +249,15 @@ produces. The session counts as used.
 On failure the connection stays a control connection. The error is `NoGroup`
 or `NoSession` if the place finds nothing, and `Spawn` if the session could
 not be started.
+
+### Create
+
+Starts a new session in the group, with a PTY of `size`, and attaches nothing
+to it: the connection stays a control connection. The directory and the
+environment are as for [`Attach`](#attach).
+
+`Created` names the session, which does not count as used. The error is
+`Spawn` if the session could not be started.
 
 ## Terminal packets
 

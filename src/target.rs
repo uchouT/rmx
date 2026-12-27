@@ -49,6 +49,14 @@ impl Target {
         }
     }
 
+    /// For commands which act on a group and none of its sessions.
+    pub fn group(&self) -> Result<&str> {
+        match self.session {
+            Which::LastUsed => Ok(&self.group),
+            _ => bail!("name only the group: {}", self.group),
+        }
+    }
+
     /// For commands which act on a session or a whole group.
     pub fn scope(&self) -> Result<Scope<'_>> {
         match self.session {

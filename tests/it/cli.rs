@@ -105,6 +105,22 @@ fn attach_in_a_session_or_a_popup_moves_the_terminal() {
 }
 
 #[test]
+fn a_session_is_created_without_a_terminal_and_moves_none() {
+    let rmx = Rmx::new();
+    // Starts the daemon.
+    assert_eq!(rmx.run(&["create", "build"]), "build:0\n");
+    rmx.run(&["send", "build:0", "stty size; echo made-$((1+1))\r"]);
+    eventually(|| rmx.run(&["history", "build:0"]).contains("made-2"));
+    assert!(rmx.run(&["history", "build:0"]).contains("24 80"));
+
+    let mut term = rmx.attach("work");
+    term.input(&format!("{RMX} c build; echo in-$RMX_SESSION\r"));
+    term.expect("build:1");
+    term.expect("in-work:0");
+    assert_eq!(rmx.run(&["ls"]), "build:0\t\nbuild:1\t\nwork:0\t\n");
+}
+
+#[test]
 fn a_session_which_ends_under_a_popup_leads_to_the_next() {
     let rmx = Rmx::new();
     let mut term = rmx.attach("g");

@@ -281,7 +281,8 @@ impl Client {
             daemon::ControlMessage::Error(error) => self.fell_through(Some(error)),
             daemon::ControlMessage::Attached { .. }
             | daemon::ControlMessage::Ok
-            | daemon::ControlMessage::Text(_) => Step::End(End::Invalid),
+            | daemon::ControlMessage::Text(_)
+            | daemon::ControlMessage::Created(_) => Step::End(End::Invalid),
         }
     }
 

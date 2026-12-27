@@ -10,6 +10,7 @@ const SESSIONS: u8 = 0x82;
 const OK: u8 = 0x83;
 const ERROR: u8 = 0x84;
 const TEXT: u8 = 0x85;
+const CREATED: u8 = 0x86;
 
 const OUTPUT: u8 = 0x90;
 const EXITED: u8 = 0xA0;
@@ -34,6 +35,8 @@ pub enum ControlMessage<'a> {
     Error(Error),
     /// Part of the answer to a history.
     Text(&'a [u8]),
+    /// The answer to a create: the session it started.
+    Created(SessionAddr<'a>),
 }
 
 /// The session's output and events, on a session connection.
@@ -105,6 +108,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Ok => OK,
             Self::Error(_) => ERROR,
             Self::Text(_) => TEXT,
+            Self::Created(_) => CREATED,
         }
     }
 
@@ -115,6 +119,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Ok => 0,
             Self::Error(_) => Error::SIZE,
             Self::Text(bytes) => bytes.len(),
+            Self::Created(addr) => addr.size(),
         }
     }
 
@@ -134,6 +139,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Ok => {}
             Self::Error(error) => error.write(w),
             Self::Text(bytes) => w.bytes(bytes),
+            Self::Created(addr) => addr.write(w),
         }
     }
 
@@ -152,6 +158,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             OK => Self::Ok,
             ERROR => Self::Error(Error::read(r)?),
             TEXT => Self::Text(r.rest()),
+            CREATED => Self::Created(SessionAddr::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }

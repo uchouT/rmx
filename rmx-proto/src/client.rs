@@ -10,6 +10,7 @@ const SEND: u8 = 0x04;
 const HISTORY: u8 = 0x05;
 const SWITCH: u8 = 0x06;
 const ATTACH: u8 = 0x07;
+const CREATE: u8 = 0x08;
 
 const INPUT: u8 = 0x10;
 const REPORT: u8 = 0x11;
@@ -54,6 +55,14 @@ pub enum ControlMessage<'a> {
         dir: Directory<'a>,
         /// Added to the environment of the session's process: `KEY=VALUE`
         /// entries, each followed by a NUL.
+        env: &'a [u8],
+    },
+    /// Starts a session in the group, with a PTY of `size` and no terminal
+    /// attached. `dir` and `env` are as for an attach.
+    Create {
+        group: &'a str,
+        size: Size,
+        dir: Directory<'a>,
         env: &'a [u8],
     },
 }
@@ -114,6 +123,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::History { .. } => HISTORY,
             Self::Switch { .. } => SWITCH,
             Self::Attach { .. } => ATTACH,
+            Self::Create { .. } => CREATE,
         }
     }
 
@@ -128,6 +138,9 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Attach {
                 place, dir, env, ..
             } => place.size() + Size::SIZE + dir.size() + env.len(),
+            Self::Create {
+                group, dir, env, ..
+            } => str_size(group) + Size::SIZE + dir.size() + env.len(),
         }
     }
 
@@ -167,6 +180,17 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 dir.write(w);
                 w.bytes(env);
             }
+            Self::Create {
+                group,
+                size,
+                dir,
+                env,
+            } => {
+                w.str(group);
+                size.write(w);
+                dir.write(w);
+                w.bytes(env);
+            }
         }
     }
 
@@ -191,22 +215,29 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 addr: SessionAddr::read(r)?,
                 place: Place::read(r)?,
             },
-            ATTACH => {
-                let (place, size, dir) = (Place::read(r)?, Size::read(r)?, Directory::read(r)?);
-                let env = r.rest();
-                if !env.is_empty() && !env.ends_with(&[0]) {
-                    return Err(DecodeError::Malformed("environment does not end with NUL"));
-                }
-                Self::Attach {
-                    place,
-                    size,
-                    dir,
-                    env,
-                }
-            }
+            ATTACH => Self::Attach {
+                place: Place::read(r)?,
+                size: Size::read(r)?,
+                dir: Directory::read(r)?,
+                env: environment(r)?,
+            },
+            CREATE => Self::Create {
+                group: r.str()?,
+                size: Size::read(r)?,
+                dir: Directory::read(r)?,
+                env: environment(r)?,
+            },
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
+}
+
+fn environment<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], DecodeError> {
+    let env = r.rest();
+    if !env.is_empty() && !env.ends_with(&[0]) {
+        return Err(DecodeError::Malformed("environment does not end with NUL"));
+    }
+    Ok(env)
 }
 
 impl<'a> Packet<'a> for SessionMessage<'a> {}

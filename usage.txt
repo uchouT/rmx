@@ -5,6 +5,8 @@ usage: rmx <command>
   a, attach <group>:<id>         attach to that session of the group
   a, attach <group>:+            attach to a new session of the group
                                  (in a session, its terminal switches there)
+  c, create <group>              start a new session of the group in the
+                                 background, and print its <group>:<id>
   ls, list [--tree]              list sessions as <group>:<id> and name; a *
                                  marks $RMX_SESSION; --tree draws them below
                                  their groups

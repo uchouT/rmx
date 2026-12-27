@@ -29,14 +29,39 @@ fn a_killed_session_keeps_its_id_until_it_exits() {
     assert!(control.is_empty());
 }
 
+#[test]
+fn a_created_session_is_not_the_one_used_last() {
+    let mut control = Control::default();
+    assert_eq!(start(&mut control), 0);
+    let create = encode(&ControlMessage::Create {
+        group: "g",
+        size: Size::default(),
+        dir: Directory::Home,
+        env: b"",
+    });
+    let Step::Create { addr, .. } = control.process(&create).then else {
+        panic!("not created");
+    };
+    assert_eq!(addr, g(1));
+    assert_eq!(attach(&mut control, Place::Last("g")), 0);
+    // It is there all the same.
+    let one = Place::At(Scope::Session(g(1)));
+    assert_eq!(attach(&mut control, one), 1);
+}
+
 fn g(id: u32) -> SessionAddr<'static> {
     SessionAddr { group: "g", id }
 }
 
 /// Starts a session in the group, and returns its id.
 fn start(control: &mut Control) -> u32 {
+    attach(control, Place::New("g"))
+}
+
+/// Attaches to the place, and returns the id of the session there.
+fn attach(control: &mut Control, place: Place<'_>) -> u32 {
     let attach = encode(&ControlMessage::Attach {
-        place: Place::New("g"),
+        place,
         size: Size::default(),
         dir: Directory::Home,
         env: b"",

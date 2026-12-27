@@ -29,6 +29,7 @@ its first session and is gone with its last, and so does the daemon.
 ```sh
 rmx attach work      # the group's last used session, started if need be
 rmx attach work:+    # a new session in the group
+rmx create work      # the same, with no terminal attached; prints its address
 rmx ls --tree        # the sessions, below their groups
 ```
 

@@ -4,6 +4,7 @@ mod attach;
 mod daemon;
 mod popup;
 mod prefix;
+mod start;
 mod target;
 mod tty;
 
@@ -11,7 +12,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use rmx_proto::client::{ControlMessage, Format};
+use rmx_proto::client::{ControlMessage, Directory, Format, Size};
 use rmx_proto::daemon::{ControlMessage as Reply, SessionInfo};
 use rmx_proto::{MAX_PACKET, SessionAddr};
 
@@ -35,6 +36,7 @@ fn run() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["a" | "attach", target] => attach::run(target.parse()?),
+        ["c" | "create", target] => create(&target.parse()?),
         ["ls" | "list"] => list(false),
         ["ls" | "list", "--tree"] => list(true),
         ["k" | "kill", target] => {
@@ -54,6 +56,30 @@ fn run() -> Result<()> {
         ["daemon", "--detach"] => daemon::detach(),
         _ => bail!("{USAGE}"),
     }
+}
+
+/// Starts a session no terminal is attached to, and prints its address.
+fn create(target: &Target) -> Result<()> {
+    let group = target.group()?;
+    let (dir, env) = (start::dir(), start::env());
+    let mut conn = daemon::connect_or_start()?;
+    conn.send(&ControlMessage::Create {
+        group,
+        // Until a terminal is attached, which has its own.
+        size: Size {
+            cols: 80,
+            rows: 24,
+            ..Size::default()
+        },
+        dir: dir.as_deref().map_or(Directory::Home, Directory::Path),
+        env: &env,
+    })?;
+    match daemon::reply(&mut conn)? {
+        Reply::Created(SessionAddr { group, id }) => println!("{group}:{id}"),
+        Reply::Error(error) => return Err(error.into()),
+        reply => bail!("unexpected reply {reply:?}"),
+    }
+    Ok(())
 }
 
 fn list(tree: bool) -> Result<()> {

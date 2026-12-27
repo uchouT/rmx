@@ -70,6 +70,17 @@ fn every_packet_has_its_bytes() {
         0x07,
         &[b"\x03\x01\0\0\0g", size, b"\x02", G2],
     );
+    let create = Request::Create {
+        group: "g",
+        size: SIZE,
+        dir: Directory::Path("/"),
+        env: b"A=b\0",
+    };
+    check(
+        create,
+        0x08,
+        &[b"\x01\0\0\0g", size, b"\x01\x01\0\0\0/", b"A=b\0"],
+    );
 
     use client::SessionMessage as Terminal;
     check(Terminal::Input(b"x"), 0x10, &[b"x"]);
@@ -107,6 +118,7 @@ fn every_packet_has_its_bytes() {
         check(daemon::SessionMessage::Error(error), 0x84, &[bytes]);
     }
     check(Answer::Text(b"x"), 0x85, &[b"x"]);
+    check(Answer::Created(ADDR), 0x86, &[G2]);
 
     use daemon::SessionMessage as Event;
     check(Event::Output(b"x"), 0x90, &[b"x"]);

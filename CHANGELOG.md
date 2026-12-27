@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `rmx create <group>` starts a session in the background and prints its
+  address, for scripts and whatever else has no terminal
 - `rmx kill <group>` ends every session of a group, as does `rmx-select` on a
   group's line
 - A killed session is gone at once, not only when its process has exited

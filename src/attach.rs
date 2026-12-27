@@ -20,6 +20,7 @@ use signal_hook_mio::v1_0::Signals;
 use crate::daemon::DaemonConn;
 use crate::popup;
 use crate::prefix::{Event, Prefix};
+use crate::start;
 use crate::target::{Target, Which};
 use crate::tty::Tty;
 
@@ -28,22 +29,6 @@ const SESSION: Token = Token(1);
 const PENDING: Token = Token(2);
 const SIGNALS: Token = Token(3);
 const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
-
-/// The variables which describe where the client runs rather than where the
-/// daemon does: a new session gets the client's.
-const CLIENT_ENV: [&str; 11] = [
-    "TERM",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "XAUTHORITY",
-    "WINDOWID",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "SSH_CONNECTION",
-    "KITTY_LISTEN_ON",
-    "KITTY_PID",
-    "KITTY_WINDOW_ID",
-];
 
 /// How many reads of session output are handled before the keyboard gets a
 /// turn.
@@ -139,14 +124,11 @@ impl Attached {
             Which::Id(_) => crate::daemon::connect()?.context("no sessions")?,
             _ => crate::daemon::connect_or_start()?,
         };
-        let mut client = rmx_core::Client::new(tty.size()?, client_env());
+        let mut client = rmx_core::Client::new(tty.size()?, start::env());
         // A session the first attach starts is where the client was started;
         // one started later is where the session left for it is.
-        let dir = std::env::current_dir()
-            .ok()
-            .and_then(|dir| dir.into_os_string().into_string().ok());
         let send = client
-            .attach(target.place(), dir.as_deref())
+            .attach(target.place(), start::dir().as_deref())
             .unwrap_or_default();
 
         let mut attached = Self {
@@ -444,18 +426,4 @@ enum Received {
     All,
     /// Not everything yet.
     Some,
-}
-
-/// The client's values of [`CLIENT_ENV`], as `KEY=VALUE` entries each
-/// followed by a 0 byte.
-fn client_env() -> Vec<u8> {
-    let mut env = Vec::new();
-    for key in CLIENT_ENV {
-        if let Some(value) = std::env::var_os(key) {
-            env.extend_from_slice(format!("{key}=").as_bytes());
-            env.extend_from_slice(value.as_encoded_bytes());
-            env.push(0);
-        }
-    }
-    env
 }

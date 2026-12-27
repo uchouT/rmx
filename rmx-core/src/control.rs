@@ -67,6 +67,14 @@ pub enum Step<'a> {
         size: Size,
         start: Option<Start<'a>>,
     },
+    /// Start this session, with a PTY of `size`. It is in the registry
+    /// already. If it cannot be started, that is the answer, not `send`; it
+    /// then ends as any session does, see [`exited`](Control::exited).
+    Create {
+        addr: SessionAddr<'a>,
+        size: Size,
+        start: Start<'a>,
+    },
     /// Close the connection once `send` is out: where its next packet starts
     /// cannot be relied on.
     Close,
@@ -136,6 +144,20 @@ impl Control {
                 Ok(then) => return Outcome { send, then },
                 Err(error) => daemon::ControlMessage::Error(error),
             },
+            ControlMessage::Create {
+                group,
+                size,
+                dir,
+                env,
+            } => {
+                let addr = self.add(group);
+                push(&mut send, &daemon::ControlMessage::Created(addr));
+                let start = Start { dir, env };
+                return Outcome {
+                    send,
+                    then: Step::Create { addr, size, start },
+                };
+            }
         };
         push(&mut send, &answer);
         Outcome {
