@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "rmx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "mio",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "rmx-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmx-proto",
 ]

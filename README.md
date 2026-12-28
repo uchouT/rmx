@@ -15,6 +15,10 @@ Persistent terminal sessions, in groups, switched with a prefix key.
 - **Invisible to what it keeps alive.** A program in a session sees an
   ordinary terminal.
 
+## Install
+
+Download from [release](https://github.com/uchouT/rmx/releases).
+
 ## Sessions and groups
 
 Sessions are laid out the way [niri](https://github.com/YaLTeR/niri) lays out
@@ -51,20 +55,13 @@ export RMX_POPUP=rmx-select
 
 ## Usage
 
-`rmx` with no arguments prints [usage.txt](usage.txt): the commands, the keys,
+`rmx -h` prints [usage.txt](usage.txt): the commands, the keys,
 and how `$RMX_PREFIX` names another prefix key than `ctrl-b`.
 
 ## Development
 
-rmx runs on Linux and macOS. Building it takes Rust and
-[Zig](https://ziglang.org/) 0.17, which builds libghostty-vt:
-
-```sh
-cargo install --path .
-```
-
-To work on it, [Nix](https://nixos.org/) brings these and the other tools, in
-the versions CI uses:
+[Nix](https://nixos.org/) brings the compilers and the other tools, in the
+versions CI uses:
 
 ```sh
 nix develop

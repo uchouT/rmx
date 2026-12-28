@@ -35,7 +35,7 @@ unwrap_used = "deny"
 
 [package]
 name = "rmx"
-version = "0.1.0"
+version = "0.2.0"
 description = "Persistent terminal sessions with groups. Client, CLI and daemon in one binary."
 authors.workspace = true
 edition.workspace = true

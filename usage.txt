@@ -1,44 +1,50 @@
 usage: rmx <command>
 
-  a, attach <group>              attach to the group's last used session; the
-                                 group is created if it does not exist
-  a, attach <group>:<id>         attach to that session of the group
-  a, attach <group>:+            attach to a new session of the group
-                                 (in a session, its terminal switches there)
-  c, create <group>              start a new session of the group in the
-                                 background, and print its <group>:<id>
-  ls, list [--tree]              list sessions as <group>:<id> and name; a *
-                                 marks $RMX_SESSION; --tree draws them below
-                                 their groups
-  k, kill <group>[:<id>]            end a session, or all of a group
-  r, rename [<group>:<id>] <name>   set the display name of a session, or of
-                                 $RMX_SESSION
-  send <group>:<id> [<text>]     write the text, or stdin, to a session as if
-                                 typed; nothing is added, not even a newline
-  history [<group>:<id>]         print a session's scrollback and screen, or
-          [--vt] [--screen | --scrollback <lines>]
-                                 those of $RMX_SESSION; --vt keeps the styles
-  env [<group>:<id>]             print shell commands which set the variables
-                                 of the terminal a session, or $RMX_SESSION,
-                                 is attached to; see $RMX_TRACK_ENV
+  [a]ttach <group>                attach to the group's last used session; the
+                                  group is created if it does not exist
+  [a]ttach <group>:<id>           attach to that session of the group
+  [a]ttach <group>:+              attach to a new session of the group
+  [c]reate <group>                start a new session of the group in the
+                                  background, and print its <group>:<id>
+  [k]ill <group>[:<id>]           end a session, or all of a group
+  [r]ename [<group>:<id>] <name>  set a session's display name
+  ls, list [--tree]               list sessions and their names, with a * on
+                                  the current one; --tree draws them below
+                                  their groups
+  send <group>:<id> [<text>]      write the text, or stdin, to a session as if
+                                  typed; nothing is added, not even a newline
+  history [<group>:<id>]          print a session's scrollback and screen
+    --screen                      the screen alone
+    --scrollback <lines>          at most that many lines of scrollback
+    --vt                          keep the styles
+  env [<group>:<id>]              print the variables of a session's terminal;
+                                  its shell takes them over with
+                                  eval "$(rmx env)"
+  -h, --help                      print this
+  -v, --version                   print the version
 
-while attached, press the prefix key, ctrl-b or  what $RMX_PREFIX  names  and
-then:
+Without [<group>:<id>], a command is about the current session, the one rmx
+runs in. In a session, attach switches its terminal.
 
-  d       detach
-  c       new session in the group
-  h, l    previous, next session of the group
-  j, k    next, previous group, at the session used last
-  s       run $RMX_POPUP, if set, to pick a session
+keys, after the prefix key:
+
+  d         detach
+  c         new session in the group
+  h, l      previous, next session of the group
+  j, k      next, previous group, at the session used last
+  s         run $RMX_POPUP
   <prefix>  send the prefix key itself
 
-$RMX_PREFIX names one key: C-, A-, S- and Super- for ctrl, alt, shift and
-super, then a character or one of space, tab, enter, esc, backspace, ins,
-del, home, end, pageup, pagedown, up, down, left, right, f1 to f12; as in
-C-a, A-x, C-space or f5. Terminals send C-i as tab and C-m as enter, and
-not all of them send combinations like C-S-a or Super-a.
+environment:
 
-$RMX_TRACK_ENV names variables, separated by commas, which a session takes
-from the terminal besides DISPLAY, WAYLAND_DISPLAY, XAUTHORITY, WINDOWID,
-SSH_AUTH_SOCK, SSH_AGENT_PID, SSH_CONNECTION, KITTY_LISTEN_ON, KITTY_PID and
-KITTY_WINDOW_ID.
+  RMX_PREFIX     the prefix key, ctrl-b if not set: any of C-, A-, S- and
+                 Super- for ctrl, alt, shift and super, then a character or
+                 one of space, tab, enter, esc, backspace, ins, del, home, end,
+                 pageup, pagedown, up, down, left, right, f1 to f12; as in C-a,
+                 A-x, C-space or f5. Terminals send C-i as tab and C-m as enter,
+                 and not all of them send combinations like C-S-a or Super-a.
+  RMX_POPUP      the command to pick a session with
+  RMX_TRACK_ENV  variables, separated by commas, which a session takes from its
+                 terminal besides DISPLAY, WAYLAND_DISPLAY, XAUTHORITY,
+                 WINDOWID, SSH_AUTH_SOCK, SSH_AGENT_PID, SSH_CONNECTION,
+                 KITTY_LISTEN_ON, KITTY_PID and KITTY_WINDOW_ID

@@ -56,6 +56,14 @@ fn run() -> Result<()> {
         ["env", target] => environment(&target.parse()?),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        ["-v" | "--version"] => {
+            println!("rmx {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         _ => bail!("{USAGE}"),
     }
 }
