@@ -11,6 +11,7 @@ const HISTORY: u8 = 0x05;
 const SWITCH: u8 = 0x06;
 const ATTACH: u8 = 0x07;
 const CREATE: u8 = 0x08;
+const ENVIRONMENT: u8 = 0x09;
 
 const INPUT: u8 = 0x10;
 const REPORT: u8 = 0x11;
@@ -47,14 +48,14 @@ pub enum ControlMessage<'a> {
         place: Place<'a>,
     },
     /// Makes the connection a session connection of the session at the place.
-    /// `size` is that of the client's terminal; `dir` and `env` are used only
-    /// if a session is started.
+    /// `size` is that of the client's terminal; `dir` is used only if a session
+    /// is started.
     Attach {
         place: Place<'a>,
         size: Size,
         dir: Directory<'a>,
-        /// Added to the environment of the session's process: `KEY=VALUE`
-        /// entries, each followed by a NUL.
+        /// What the client says of its environment, for [`variables`]. A
+        /// session which is started gets it on top of the daemon's.
         env: &'a [u8],
     },
     /// Starts a session in the group, with a PTY of `size` and no terminal
@@ -65,6 +66,8 @@ pub enum ControlMessage<'a> {
         dir: Directory<'a>,
         env: &'a [u8],
     },
+    /// Asks for the environment a session's leader attached with.
+    Environment(SessionAddr<'a>),
 }
 
 /// A terminal's packet, on a session connection. None is answered.
@@ -124,6 +127,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Switch { .. } => SWITCH,
             Self::Attach { .. } => ATTACH,
             Self::Create { .. } => CREATE,
+            Self::Environment(_) => ENVIRONMENT,
         }
     }
 
@@ -141,6 +145,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Create {
                 group, dir, env, ..
             } => str_size(group) + Size::SIZE + dir.size() + env.len(),
+            Self::Environment(addr) => addr.size(),
         }
     }
 
@@ -191,6 +196,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 dir.write(w);
                 w.bytes(env);
             }
+            Self::Environment(addr) => addr.write(w),
         }
     }
 
@@ -227,9 +233,20 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
                 dir: Directory::read(r)?,
                 env: environment(r)?,
             },
+            ENVIRONMENT => Self::Environment(SessionAddr::read(r)?),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
+}
+
+/// The variables in an encoded environment: `NAME=VALUE` entries, and `NAME`
+/// for one which is not set, each followed by a NUL.
+pub fn variables(env: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    env.split_inclusive(|&b| b == 0).map(|entry| {
+        let entry = entry.strip_suffix(b"\0").unwrap_or(entry);
+        let mut parts = entry.splitn(2, |&b| b == b'=');
+        (parts.next().unwrap_or_default(), parts.next())
+    })
 }
 
 fn environment<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], DecodeError> {

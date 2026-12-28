@@ -185,6 +185,46 @@ fn a_program_which_asked_for_size_reports_hears_of_another_leader() {
 }
 
 #[test]
+fn a_shell_takes_over_the_environment_of_the_terminal_typed_in() {
+    let rmx = Rmx::new();
+    let desk = [("DISPLAY", ":0"), ("SSH_AUTH_SOCK", "/desk")];
+    let ssh = [
+        ("SSH_AUTH_SOCK", "/it's $HOME"),
+        ("RMX_TRACK_ENV", "FOO, BAR"),
+        ("BAR", "bar"),
+    ];
+    let show = r#"echo "$DISPLAY|$SSH_AUTH_SOCK|$BAR|$TERM.""#;
+    let take_over = format!("eval \"$({RMX} env)\"; {show}\r");
+
+    let mut desk = rmx.attach_in(&desk, "g");
+    desk.input(&format!("{show}\r"));
+    desk.expect(":0|/desk||xterm-256color.");
+    let mut ssh = rmx.attach_in(&ssh, "g");
+    ssh.input(&take_over);
+    ssh.expect("|/it's $HOME|bar|xterm-256color.");
+    desk.input(&take_over);
+    desk.expect(":0|/desk|bar|xterm-256color.");
+
+    // Without a terminal, there is nothing to take over.
+    for term in [ssh, desk] {
+        term.input("\x02d");
+        drop(term);
+    }
+    eventually(|| rmx.run(&["env", "g:0"]).is_empty());
+}
+
+#[test]
+fn a_session_has_no_variable_its_client_does_not_have() {
+    let rmx = Rmx::new();
+    let desk = [("DISPLAY", ":0"), ("SSH_AUTH_SOCK", "/desk")];
+    // Starts the daemon, which has them from then on.
+    rmx.run_in(&desk, &["create", "desk"]);
+    rmx.run_in(&[("SSH_AUTH_SOCK", "/ssh")], &["create", "ssh"]);
+    rmx.run(&["send", "ssh:0", "echo \"[$DISPLAY|$SSH_AUTH_SOCK]\"\r"]);
+    eventually(|| rmx.run(&["history", "ssh:0"]).contains("[|/ssh]"));
+}
+
+#[test]
 fn packets_behind_an_attach_reach_the_session() {
     let rmx = Rmx::new();
     let _term = rmx.attach("g");

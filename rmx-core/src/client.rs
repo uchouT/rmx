@@ -282,7 +282,8 @@ impl Client {
             daemon::ControlMessage::Attached { .. }
             | daemon::ControlMessage::Ok
             | daemon::ControlMessage::Text(_)
-            | daemon::ControlMessage::Created(_) => Step::End(End::Invalid),
+            | daemon::ControlMessage::Created(_)
+            | daemon::ControlMessage::Environment(_) => Step::End(End::Invalid),
         }
     }
 

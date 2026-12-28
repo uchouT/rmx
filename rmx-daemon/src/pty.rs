@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use rmx_proto::SessionAddr;
-use rmx_proto::client::Size;
+use rmx_proto::client::{Size, variables};
 use rustix::fs::{Mode, OFlags};
 use rustix::termios::Winsize;
 
@@ -24,9 +24,8 @@ pub struct Pty {
 
 impl Pty {
     /// Starts the user's login shell on a new PTY of the given size, in `dir`
-    /// if that is a directory and in the user's home otherwise. `env` is
-    /// `KEY=VALUE` entries, each followed by a NUL, added to the daemon's
-    /// environment.
+    /// if that is a directory and in the user's home otherwise. The client's
+    /// variables in `env` go on top of the daemon's environment.
     pub fn spawn(
         addr: SessionAddr<'_>,
         size: Size,
@@ -68,14 +67,16 @@ impl Pty {
             command.current_dir(dir);
         }
         let mut term = std::env::var_os("TERM");
-        for entry in env.split(|&b| b == 0) {
-            if let Some(eq) = entry.iter().position(|&b| b == b'=') {
-                let (key, value) = (&entry[..eq], OsStr::from_bytes(&entry[eq + 1..]));
-                if key == b"TERM" {
-                    term = Some(value.to_owned());
-                }
-                command.env(OsStr::from_bytes(key), value);
+        for (name, value) in variables(env) {
+            let value = value.map(OsStr::from_bytes);
+            if name == b"TERM" {
+                term = value.map(OsStr::to_owned);
             }
+            let name = OsStr::from_bytes(name);
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
         // What is on the other end is a terminal which knows colors and
         // cursor movement, whatever the daemon was started from.

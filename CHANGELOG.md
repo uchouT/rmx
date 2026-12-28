@@ -4,6 +4,8 @@
 
 - `rmx create <group>` starts a session in the background and prints its
   address, for scripts and whatever else has no terminal
+- `rmx env` prints the environment of the terminal a session is attached to,
+  for its shell to catch up with; `$RMX_TRACK_ENV` adds variables to it
 - `rmx kill <group>` ends every session of a group, as does `rmx-select` on a
   group's line
 - A killed session is gone at once, not only when its process has exited
@@ -15,6 +17,8 @@
 - `ls --tree` names a session as `<group>:<id>`
 - Fixed: when a session ended under a popup, its terminal was given up instead
   of moving on
+- Fixed: a new session got the daemon's `DISPLAY`, `SSH_AUTH_SOCK` and the like
+  if the terminal it was started from has none
 - Fixed: Neovim kept its size when another terminal took the lead, if that
   terminal reports its size in band, as kitty and Ghostty do
 - Fixed: the working directory and the colors a program set were garbled or

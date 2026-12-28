@@ -18,9 +18,9 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook_mio::v1_0::Signals;
 
 use crate::daemon::DaemonConn;
+use crate::env;
 use crate::popup;
 use crate::prefix::{Event, Prefix};
-use crate::start;
 use crate::target::{Target, Which};
 use crate::tty::Tty;
 
@@ -124,11 +124,11 @@ impl Attached {
             Which::Id(_) => crate::daemon::connect()?.context("no sessions")?,
             _ => crate::daemon::connect_or_start()?,
         };
-        let mut client = rmx_core::Client::new(tty.size()?, start::env());
+        let mut client = rmx_core::Client::new(tty.size()?, env::tracked()?);
         // A session the first attach starts is where the client was started;
         // one started later is where the session left for it is.
         let send = client
-            .attach(target.place(), start::dir().as_deref())
+            .attach(target.place(), env::dir().as_deref())
             .unwrap_or_default();
 
         let mut attached = Self {

@@ -54,6 +54,8 @@ pub struct Session<V> {
 struct ConnState {
     /// The size of its terminal.
     size: Size,
+    /// The environment its client runs in, encoded.
+    env: Vec<u8>,
     flow: Flow,
 }
 
@@ -102,16 +104,18 @@ impl<V: Vt> Session<V> {
         }
     }
 
-    /// Takes in a session connection whose terminal has `size`: the user is at
-    /// that terminal now, so it leads. Returns its id, and its greeting:
-    /// `Attached`, with the session's display name `name`, then the screen.
-    pub fn join(&mut self, name: &str, size: Size) -> (ConnId, Outcome) {
+    /// Takes in a session connection whose terminal has `size`, and whose
+    /// client runs in `env`: the user is at that terminal now, so it leads.
+    /// Returns its id, and its greeting: `Attached`, with the session's display
+    /// name `name`, then the screen.
+    pub fn join(&mut self, name: &str, size: Size, env: Vec<u8>) -> (ConnId, Outcome) {
         let id = ConnId(self.next_id);
         self.next_id += 1;
         self.conns.insert(
             id,
             ConnState {
                 size,
+                env,
                 flow: Flow::Live,
             },
         );
@@ -217,6 +221,10 @@ impl<V: Vt> Session<V> {
                 }
                 None => daemon::ControlMessage::Error(Error::NoClient),
             },
+            Ok(ControlMessage::Environment(_)) => match self.leader() {
+                Some(leader) => daemon::ControlMessage::Environment(&leader.env),
+                None => daemon::ControlMessage::Error(Error::NoClient),
+            },
             // The control thread answers the others itself.
             Ok(_) | Err(_) => daemon::ControlMessage::Error(Error::Invalid),
         };
@@ -312,8 +320,12 @@ impl<V: Vt> Session<V> {
         }
     }
 
+    fn leader(&self) -> Option<&ConnState> {
+        self.conns.get(&self.leader?)
+    }
+
     fn follow_leader(&mut self) -> Option<Size> {
-        let size = self.conns.get(&self.leader?)?.size;
+        let size = self.leader()?.size;
         if size == self.size {
             return None;
         }

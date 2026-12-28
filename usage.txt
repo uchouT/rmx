@@ -18,6 +18,9 @@ usage: rmx <command>
   history [<group>:<id>]         print a session's scrollback and screen, or
           [--vt] [--screen | --scrollback <lines>]
                                  those of $RMX_SESSION; --vt keeps the styles
+  env [<group>:<id>]             print shell commands which set the variables
+                                 of the terminal a session, or $RMX_SESSION,
+                                 is attached to; see $RMX_TRACK_ENV
 
 while attached, press the prefix key, ctrl-b or  what $RMX_PREFIX  names  and
 then:
@@ -34,3 +37,8 @@ super, then a character or one of space, tab, enter, esc, backspace, ins,
 del, home, end, pageup, pagedown, up, down, left, right, f1 to f12; as in
 C-a, A-x, C-space or f5. Terminals send C-i as tab and C-m as enter, and
 not all of them send combinations like C-S-a or Super-a.
+
+$RMX_TRACK_ENV names variables, separated by commas, which a session takes
+from the terminal besides DISPLAY, WAYLAND_DISPLAY, XAUTHORITY, WINDOWID,
+SSH_AUTH_SOCK, SSH_AGENT_PID, SSH_CONNECTION, KITTY_LISTEN_ON, KITTY_PID and
+KITTY_WINDOW_ID.

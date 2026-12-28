@@ -105,6 +105,7 @@ Requests, on a control connection:
 | 0x06 | [`Switch`](#switch) | `address`, `place` | `Ok` or `Error` |
 | 0x07 | [`Attach`](#attach) | `place`, `size`, `directory`, `bytes` environment | `Attached` or `Error` |
 | 0x08 | [`Create`](#create) | `string` group, `size`, `directory`, `bytes` environment | `Created` or `Error` |
+| 0x09 | [`Environment`](#environment) | `address` | `Environment` or `Error` |
 
 Answers:
 
@@ -116,6 +117,7 @@ Answers:
 | 0x84 | [`Error`](#errors) | `u8` code, `i32` detail | The request failed. |
 | 0x85 | `Text` | `bytes` | Part of a history; the parts in order are the whole. |
 | 0x86 | `Created` | `address` | This session is started. |
+| 0x87 | [`Environment`](#environment) | `bytes` | The environment the leader attached with. |
 
 Terminal packets, on a session connection. None is answered:
 
@@ -228,7 +230,7 @@ Makes the connection a session connection of the session at `place`.
 | place | `place` | |
 | size | `size` | of the client's terminal; also the PTY's first size if a session is started |
 | directory | `directory` | where the process of a session which is started begins |
-| environment | `bytes` | `KEY=VALUE` entries, each followed by a 0 byte; may be empty |
+| environment | `bytes` | `NAME=VALUE` entries, and `NAME` for a variable the client does not have, each followed by a 0 byte; may be empty |
 
 | Kind | Directory | Fields | |
 |---|---|---|---|
@@ -236,10 +238,14 @@ Makes the connection a session connection of the session at `place`.
 | 1 | Path | `string` path | that path |
 | 2 | Of | `address` | where the shell of the session at the address is |
 
-The directory and the environment are used only if a session is started. It
-runs the user's login shell, in the daemon's environment with the entries
-added on top. If the path, or the session of Of, does not exist, it begins in
-the user's home.
+The environment is what describes where the client runs, such as `DISPLAY` or
+`SSH_AUTH_SOCK`; the client chooses the variables. They stay with the
+connection, for [`Environment`](#environment).
+
+A session which is started runs the user's login shell, in the daemon's
+environment with the entries set and unset on top. The directory is used only
+then. If the path, or the session of Of, does not exist, it begins in the
+user's home.
 
 On success the answer is `Attached`, which names the session the place led
 to. The connection is a session connection, flowing: the `Output` which
@@ -258,6 +264,15 @@ environment are as for [`Attach`](#attach).
 
 `Created` names the session, which does not count as used. The error is
 `Spawn` if the session could not be started.
+
+### Environment
+
+Asks for the environment the session's leader sent with its `Attach`, which
+comes back as it was. A process keeps the environment it was started with, and
+the terminal its user is at may since be another: a shell in the session can
+catch up with this.
+
+Without a session connection, the answer is `NoClient`.
 
 ## Terminal packets
 

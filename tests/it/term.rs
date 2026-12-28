@@ -32,17 +32,33 @@ impl Rmx {
     /// Runs a command which has to work; returns what it printed.
     #[track_caller]
     pub fn run(&self, args: &[&str]) -> String {
-        let output = self.command().args(args).output().unwrap();
+        self.run_in(&[], args)
+    }
+
+    /// As [`run`](Self::run), with more in the environment.
+    #[track_caller]
+    pub fn run_in(&self, env: &[(&str, &str)], args: &[&str]) -> String {
+        let mut command = self.command();
+        let output = command
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
 
     /// Runs `rmx attach target` in a terminal of 80 columns and 24 rows.
     pub fn attach(&self, target: &str) -> Term {
+        self.attach_in(&[], target)
+    }
+
+    /// As [`attach`](Self::attach), with more in the environment.
+    pub fn attach_in(&self, env: &[(&str, &str)], target: &str) -> Term {
         let (pty, terminal) = pty_process::blocking::open().unwrap();
         pty.resize(Size::new(24, 80)).unwrap();
         let mut command = self.command();
-        command.args(["attach", target]);
+        command.envs(env.iter().copied()).args(["attach", target]);
         let command = pty_process::blocking::Command::from(command);
         let client = command.spawn(terminal).unwrap();
 

@@ -47,11 +47,13 @@ type State = rmx_core::Session<Terminal>;
 /// What the control thread sends a session.
 pub enum Command {
     /// A session connection of this session from now on, whose terminal has
-    /// `size`. `name` is the session's display name.
+    /// `size` and whose client runs in `env`. `name` is the session's display
+    /// name.
     Attach {
         conn: ClientConn,
         name: String,
         size: Size,
+        env: Vec<u8>,
     },
     /// A control connection whose next packet is a request about this
     /// session. It goes back once the request is answered.
@@ -249,8 +251,13 @@ impl<'a> Worker<'a> {
                     WAKE => {
                         while let Ok(command) = self.commands.try_recv() {
                             match command {
-                                Command::Attach { conn, name, size } => {
-                                    self.attach(conn, &name, size);
+                                Command::Attach {
+                                    conn,
+                                    name,
+                                    size,
+                                    env,
+                                } => {
+                                    self.attach(conn, &name, size, env);
                                 }
                                 Command::Visit { conn } => self.visit(conn),
                                 Command::Kill => self.killed = true,
@@ -286,8 +293,8 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn attach(&mut self, mut conn: ClientConn, name: &str, size: Size) {
-        let (id, Outcome { send, resize, .. }) = self.state.join(name, size);
+    fn attach(&mut self, mut conn: ClientConn, name: &str, size: Size, env: Vec<u8>) {
+        let (id, Outcome { send, resize, .. }) = self.state.join(name, size, env);
         self.resize(resize);
         self.write_input();
         let token = Token(id.0 + FIRST_CLIENT);

@@ -52,39 +52,35 @@ pub enum Step<'a> {
     /// but keep their ids until each has [`exited`](Control::exited).
     Kill { addrs: Vec<SessionAddr<'a>> },
     /// The connection is a session connection of this session from here on:
-    /// give it to the session for good, for [`Session::join`] with `name`
-    /// and `size`. The packet is dealt with.
+    /// give it to the session for good, for [`Session::join`] with `name`,
+    /// `size` and `env`. The packet is dealt with.
     ///
-    /// With `start`, the session is a new one, to be started first with a
-    /// PTY of `size`. It is in the registry already, so that the next attach
-    /// finds it. One which cannot be started ends as any session does, see
-    /// [`exited`](Control::exited).
+    /// With `start`, the session is a new one, to be started first in that
+    /// directory, with a PTY of `size` and with `env`. It is in the registry
+    /// already, so that the next attach finds it. One which cannot be started
+    /// ends as any session does, see [`exited`](Control::exited).
     ///
     /// [`Session::join`]: crate::Session::join
     Attach {
         addr: SessionAddr<'a>,
         name: &'a str,
         size: Size,
-        start: Option<Start<'a>>,
+        env: &'a [u8],
+        start: Option<Directory<'a>>,
     },
-    /// Start this session, with a PTY of `size`. It is in the registry
-    /// already. If it cannot be started, that is the answer, not `send`; it
-    /// then ends as any session does, see [`exited`](Control::exited).
+    /// Start this session in `dir`, with a PTY of `size` and with `env`. It
+    /// is in the registry already. If it cannot be started, that is the
+    /// answer, not `send`; it then ends as any session does, see
+    /// [`exited`](Control::exited).
     Create {
         addr: SessionAddr<'a>,
         size: Size,
-        start: Start<'a>,
+        dir: Directory<'a>,
+        env: &'a [u8],
     },
     /// Close the connection once `send` is out: where its next packet starts
     /// cannot be relied on.
     Close,
-}
-
-/// How a new session is started.
-pub struct Start<'a> {
-    pub dir: Directory<'a>,
-    /// `KEY=VALUE` entries, each followed by a 0 byte.
-    pub env: &'a [u8],
 }
 
 impl Control {
@@ -126,7 +122,8 @@ impl Control {
             },
             ControlMessage::Send { addr, .. }
             | ControlMessage::History { addr, .. }
-            | ControlMessage::Switch { addr, .. } => match self.entry(addr) {
+            | ControlMessage::Switch { addr, .. }
+            | ControlMessage::Environment(addr) => match self.entry(addr) {
                 Ok(_) => {
                     return Outcome {
                         send,
@@ -140,7 +137,7 @@ impl Control {
                 size,
                 dir,
                 env,
-            } => match self.attach(place, size, Start { dir, env }) {
+            } => match self.attach(place, size, dir, env) {
                 Ok(then) => return Outcome { send, then },
                 Err(error) => daemon::ControlMessage::Error(error),
             },
@@ -152,10 +149,14 @@ impl Control {
             } => {
                 let addr = self.add(group);
                 push(&mut send, &daemon::ControlMessage::Created(addr));
-                let start = Start { dir, env };
                 return Outcome {
                     send,
-                    then: Step::Create { addr, size, start },
+                    then: Step::Create {
+                        addr,
+                        size,
+                        dir,
+                        env,
+                    },
                 };
             }
         };
@@ -208,7 +209,8 @@ impl Control {
         &'a mut self,
         place: Place<'a>,
         size: Size,
-        start: Start<'a>,
+        dir: Directory<'a>,
+        env: &'a [u8],
     ) -> Result<Step<'a>, Error> {
         let (addr, start) = match place {
             Place::At(Scope::Session(addr)) => (addr, None),
@@ -218,9 +220,9 @@ impl Control {
             }
             Place::At(Scope::Group(group)) => match self.last_used(group) {
                 Some(id) => (SessionAddr { group, id }, None),
-                None => (self.add(group), Some(start)),
+                None => (self.add(group), Some(dir)),
             },
-            Place::New(group) => (self.add(group), Some(start)),
+            Place::New(group) => (self.add(group), Some(dir)),
         };
         self.clock += 1;
         let clock = self.clock;
@@ -230,6 +232,7 @@ impl Control {
             addr,
             name: &entry.name,
             size,
+            env,
             start,
         })
     }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mio::net::UnixListener;
 use mio::{Events, Interest, Poll, Token};
-use rmx_core::control::{Outcome, Start, Step};
+use rmx_core::control::{Outcome, Step};
 use rmx_core::{Addr, Conn};
 use rmx_proto::SessionAddr;
 use rmx_proto::client::{Directory, Size};
@@ -113,11 +113,13 @@ struct ControlConn {
 enum Away {
     /// For the request at the head of the connection.
     Visit(Addr),
-    /// For good, as a session connection whose terminal has `size`.
+    /// For good, as a session connection whose terminal has `size` and whose
+    /// client runs in `env`.
     Attach {
         addr: Addr,
         name: String,
         size: Size,
+        env: Vec<u8>,
     },
 }
 
@@ -219,8 +221,13 @@ impl Daemon {
                     }
                     Ok(None)
                 }
-                Step::Create { addr, size, start } => {
-                    let started = start_session(sessions, mailbox, addr, size, start);
+                Step::Create {
+                    addr,
+                    size,
+                    dir,
+                    env,
+                } => {
+                    let started = start_session(sessions, mailbox, addr, size, dir, env);
                     started
                         .map(|()| None)
                         .map_err(|errno| (Addr::from(addr), errno))
@@ -229,16 +236,18 @@ impl Daemon {
                     addr,
                     name,
                     size,
+                    env,
                     start,
                 } => {
                     let started = match start {
-                        Some(start) => start_session(sessions, mailbox, addr, size, start),
+                        Some(dir) => start_session(sessions, mailbox, addr, size, dir, env),
                         None => Ok(()),
                     };
                     let away = Away::Attach {
                         addr: addr.into(),
                         name: name.to_owned(),
                         size,
+                        env: env.to_owned(),
                     };
                     started
                         .map(|()| Some(away))
@@ -296,7 +305,20 @@ impl Daemon {
         let _ = registry.deregister(conn.stream_mut());
         let (addr, command) = match away {
             Away::Visit(addr) => (addr, Command::Visit { conn }),
-            Away::Attach { addr, name, size } => (addr, Command::Attach { conn, name, size }),
+            Away::Attach {
+                addr,
+                name,
+                size,
+                env,
+            } => (
+                addr,
+                Command::Attach {
+                    conn,
+                    name,
+                    size,
+                    env,
+                },
+            ),
         };
         let handed = match self.sessions.get(&addr) {
             Some(handle) => handle.mailbox.post(command),
@@ -310,16 +332,17 @@ impl Daemon {
     }
 }
 
-/// Starts the session at `addr`, with a PTY of `size`. Returns the errno if
-/// it could not be started.
+/// Starts the session at `addr` in `dir`, with a PTY of `size` and with `env`.
+/// Returns the errno if it could not be started.
 fn start_session(
     sessions: &mut Sessions,
     mailbox: &Mailbox<Event>,
     addr: SessionAddr<'_>,
     size: Size,
-    start: Start<'_>,
+    dir: Directory<'_>,
+    env: &[u8],
 ) -> Result<(), i32> {
-    let dir = match start.dir {
+    let dir = match dir {
         Directory::Home => None,
         Directory::Path(path) => Some(PathBuf::from(path)),
         // Where that session's shell is.
@@ -327,7 +350,7 @@ fn start_session(
             .get(&of.into())
             .and_then(|handle| sys::cwd(handle.pid)),
     };
-    match session::spawn(addr, size, dir.as_deref(), start.env, mailbox.clone()) {
+    match session::spawn(addr, size, dir.as_deref(), env, mailbox.clone()) {
         Ok(handle) => {
             sessions.insert(addr.into(), handle);
             Ok(())

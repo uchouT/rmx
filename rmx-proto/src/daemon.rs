@@ -11,6 +11,7 @@ const OK: u8 = 0x83;
 const ERROR: u8 = 0x84;
 const TEXT: u8 = 0x85;
 const CREATED: u8 = 0x86;
+const ENVIRONMENT: u8 = 0x87;
 
 const OUTPUT: u8 = 0x90;
 const EXITED: u8 = 0xA0;
@@ -37,6 +38,8 @@ pub enum ControlMessage<'a> {
     Text(&'a [u8]),
     /// The answer to a create: the session it started.
     Created(SessionAddr<'a>),
+    /// The leader's environment, for [`variables`](crate::client::variables).
+    Environment(&'a [u8]),
 }
 
 /// The session's output and events, on a session connection.
@@ -109,6 +112,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Error(_) => ERROR,
             Self::Text(_) => TEXT,
             Self::Created(_) => CREATED,
+            Self::Environment(_) => ENVIRONMENT,
         }
     }
 
@@ -118,7 +122,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             Self::Sessions(sessions) => 4 + sessions.iter().map(SessionInfo::size).sum::<usize>(),
             Self::Ok => 0,
             Self::Error(_) => Error::SIZE,
-            Self::Text(bytes) => bytes.len(),
+            Self::Text(bytes) | Self::Environment(bytes) => bytes.len(),
             Self::Created(addr) => addr.size(),
         }
     }
@@ -138,7 +142,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             }
             Self::Ok => {}
             Self::Error(error) => error.write(w),
-            Self::Text(bytes) => w.bytes(bytes),
+            Self::Text(bytes) | Self::Environment(bytes) => w.bytes(bytes),
             Self::Created(addr) => addr.write(w),
         }
     }
@@ -159,6 +163,7 @@ impl<'a> Codec<'a> for ControlMessage<'a> {
             ERROR => Self::Error(Error::read(r)?),
             TEXT => Self::Text(r.rest()),
             CREATED => Self::Created(SessionAddr::read(r)?),
+            ENVIRONMENT => Self::Environment(r.rest()),
             other => return Err(DecodeError::UnknownType(other)),
         })
     }

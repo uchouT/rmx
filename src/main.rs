@@ -2,9 +2,9 @@
 
 mod attach;
 mod daemon;
+mod env;
 mod popup;
 mod prefix;
-mod start;
 mod target;
 mod tty;
 
@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use rmx_proto::client::{ControlMessage, Directory, Format, Size};
-use rmx_proto::daemon::{ControlMessage as Reply, SessionInfo};
+use rmx_proto::daemon::{ControlMessage as Reply, Error, SessionInfo};
 use rmx_proto::{MAX_PACKET, SessionAddr};
 
 use self::daemon::request;
@@ -52,6 +52,8 @@ fn run() -> Result<()> {
         }
         ["send", target, text] => input(&target.parse()?, text.as_bytes()),
         ["history", args @ ..] => history(args),
+        ["env"] => environment(&Target::current()?),
+        ["env", target] => environment(&target.parse()?),
         ["daemon"] => Ok(rmx_daemon::run()?),
         ["daemon", "--detach"] => daemon::detach(),
         _ => bail!("{USAGE}"),
@@ -61,7 +63,7 @@ fn run() -> Result<()> {
 /// Starts a session no terminal is attached to, and prints its address.
 fn create(target: &Target) -> Result<()> {
     let group = target.group()?;
-    let (dir, env) = (start::dir(), start::env());
+    let (dir, env) = (env::dir(), env::tracked()?);
     let mut conn = daemon::connect_or_start()?;
     conn.send(&ControlMessage::Create {
         group,
@@ -182,6 +184,25 @@ fn history(args: &[&str]) -> Result<()> {
             reply => bail!("unexpected reply {reply:?}"),
         }
     }
+}
+
+/// Prints the commands which bring a shell's environment up to that of the
+/// terminal the user is at. Without one, there is nothing to bring it up to.
+fn environment(target: &Target) -> Result<()> {
+    let addr = target.addr()?;
+    let Some(mut conn) = daemon::connect()? else {
+        bail!("no sessions")
+    };
+    conn.send(&ControlMessage::Environment(addr))?;
+    match daemon::reply(&mut conn)? {
+        Reply::Environment(env) => {
+            print(&env::shell_commands(env))?;
+        }
+        Reply::Error(Error::NoClient) => {}
+        Reply::Error(error) => return Err(error.into()),
+        reply => bail!("unexpected reply {reply:?}"),
+    }
+    Ok(())
 }
 
 /// Writes to stdout. Returns `false` once nobody reads it any more, as when
